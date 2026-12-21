@@ -1,0 +1,44 @@
+// Backend access: Supabase (REST for the public catalogue, the "shop" Edge Function for everything else),
+// or the localStorage demo when js/config.js is not filled in.
+import { CONFIG } from './config.js';
+import { initData } from './tg.js';
+import { demoCatalog, demoCall } from './demo.js';
+
+export const isDemo = !CONFIG.SUPABASE_URL || !CONFIG.SUPABASE_KEY;
+const base = () => CONFIG.SUPABASE_URL.replace(/\/+$/, '');
+
+function headers() {
+  const h = { apikey: CONFIG.SUPABASE_KEY };
+  // Legacy anon keys are JWTs and go in Authorization too; new publishable keys (sb_publishable_…) must not.
+  if (CONFIG.SUPABASE_KEY.startsWith('eyJ')) h.Authorization = `Bearer ${CONFIG.SUPABASE_KEY}`;
+  return h;
+}
+
+async function rest(path) {
+  const r = await fetch(`${base()}/rest/v1/${path}`, { headers: headers() });
+  if (!r.ok) throw new Error(`rest_${r.status}`);
+  return r.json();
+}
+
+export async function loadCatalog() {
+  if (isDemo) return demoCatalog();
+  const [categories, products, settings] = await Promise.all([
+    rest('categories?select=*&visible=eq.true&order=sort.asc,id.asc'),
+    rest('products?select=*&visible=eq.true&order=sort.asc,id.desc'),
+    rest('shop_settings?select=data&id=eq.1'),
+  ]);
+  return { categories, products, settings: settings[0]?.data || {} };
+}
+
+export async function call(action, payload = {}) {
+  if (isDemo) return demoCall(action, payload);
+  const r = await fetch(`${base()}/functions/v1/${CONFIG.FUNCTION}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, initData: initData(), ...payload }),
+  });
+  let j = {};
+  try { j = await r.json(); } catch { /* non-JSON error page */ }
+  if (!r.ok || j.error) throw new Error(j.error || `http_${r.status}`);
+  return j;
+}

@@ -1,0 +1,272 @@
+// Demo mode: drawn sample goods + a backend that lives in localStorage.
+import { cleanProduct, cleanCategory, cleanSettings, buildOrder, STATUSES } from './shared.js';
+
+// ---------- flat "product photo" illustrations ----------
+function mix(a, b, k) {
+  const p = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  const [x, y] = [p(a), p(b)];
+  return '#' + x.map((v, i) => Math.round(v + (y[i] - v) * k).toString(16).padStart(2, '0')).join('');
+}
+const lum = (h) => {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+
+function garment(type, c, bg) {
+  const dark = lum(c) < 0.3;
+  const d = mix(c, '#000000', dark ? 0.35 : 0.16);
+  const ln = dark ? mix(c, '#ffffff', 0.28) : mix(c, '#000000', 0.32);
+  const lt = mix(c, '#ffffff', 0.2);
+  const st = `stroke="${ln}" stroke-width="1.6" stroke-linejoin="round"`;
+  const line = (dd, w = 2, op = 0.7) => `<path d="${dd}" fill="none" stroke="${ln}" stroke-width="${w}" stroke-linecap="round" opacity="${op}"/>`;
+  const shade = (dd) => `<path d="${dd}" fill="#000" opacity=".07"/>`;
+  let shadowY = 352;
+  let g = '';
+  switch (type) {
+    case 'tee':
+    case 'polo':
+      g = `<path d="M98 100 L128 84 Q150 102 172 84 L202 100 L244 132 L224 172 L202 160 L202 326 Q150 334 98 326 L98 160 L76 172 L56 132 Z" fill="${c}" ${st}/>`
+        + shade('M176 156 L202 160 L202 326 Q190 329 176 330 Z')
+        + line('M65 127 L85 166') + line('M235 127 L215 166') + line('M98 314 Q150 322 202 314', 2, 0.5);
+      g += type === 'tee'
+        ? `<path d="M126 85 Q150 110 174 85" fill="none" stroke="${d}" stroke-width="7" stroke-linecap="round"/>`
+        : `<path d="M128 84 L150 106 L139 118 L120 93 Z" fill="${lt}" ${st}/><path d="M172 84 L150 106 L161 118 L180 93 Z" fill="${lt}" ${st}/>`
+          + `<rect x="145" y="106" width="10" height="40" rx="2" fill="none" stroke="${ln}" stroke-width="1.6"/>`
+          + `<circle cx="150" cy="118" r="2.6" fill="${ln}"/><circle cx="150" cy="134" r="2.6" fill="${ln}"/>`;
+      break;
+    case 'hoodie':
+      g = `<path d="M100 108 L124 94 Q150 112 176 94 L200 108 L230 140 L252 302 L228 310 L212 186 L204 186 L204 322 Q150 330 96 322 L96 186 L88 186 L72 310 L48 302 L70 140 Z" fill="${c}" ${st}/>`
+        + shade('M180 186 L204 186 L204 322 Q192 326 180 327 Z')
+        + `<path d="M120 106 Q108 58 150 52 Q192 58 180 106 Q150 122 120 106 Z" fill="${c}" ${st}/>`
+        + `<path d="M132 103 Q132 72 150 70 Q168 72 168 103 Q150 112 132 103 Z" fill="${d}"/>`
+        + `<path d="M114 252 L186 252 L196 300 L104 300 Z" fill="none" stroke="${ln}" stroke-width="1.8" opacity=".7"/>`
+        + `<path d="M48 302 L72 310 L70 324 L46 316 Z" fill="${d}"/><path d="M252 302 L228 310 L230 324 L254 316 Z" fill="${d}"/>`
+        + `<path d="M96 314 Q150 322 204 314 L204 330 Q150 338 96 330 Z" fill="${d}"/>`
+        + line('M142 110 L140 158', 3, 0.9) + line('M158 110 L160 158', 3, 0.9)
+        + `<circle cx="140" cy="160" r="3" fill="${ln}"/><circle cx="160" cy="160" r="3" fill="${ln}"/>`;
+      break;
+    case 'shirt':
+      g = `<path d="M100 104 L130 88 L170 88 L200 104 L232 140 L250 302 L228 308 L212 186 L204 186 L204 326 Q150 334 96 326 L96 186 L88 186 L72 308 L50 302 L68 140 Z" fill="${c}" ${st}/>`
+        + shade('M180 186 L204 186 L204 326 Q192 330 180 331 Z')
+        + `<path d="M130 88 L150 116 L136 126 L120 97 Z" fill="${lt}" ${st}/><path d="M170 88 L150 116 L164 126 L180 97 Z" fill="${lt}" ${st}/>`
+        + line('M150 116 L150 326', 1.6)
+        + [0, 1, 2, 3, 4, 5].map((i) => `<circle cx="150" cy="${142 + i * 30}" r="2.6" fill="${ln}"/>`).join('')
+        + `<path d="M164 150 L188 150 L188 174 Q176 178 164 174 Z" fill="none" stroke="${ln}" stroke-width="1.6" opacity=".7"/>`
+        + `<path d="M50 302 L72 308 L70 322 L48 316 Z" fill="${lt}" ${st}/><path d="M250 302 L228 308 L230 322 L252 316 Z" fill="${lt}" ${st}/>`;
+      break;
+    case 'pants':
+      g = `<path d="M104 70 L196 70 L208 334 L162 334 L151 152 L149 152 L138 334 L92 334 Z" fill="${c}" ${st}/>`
+        + shade('M180 88 L197 88 L208 334 L190 334 Z')
+        + `<path d="M104 70 L196 70 L197 88 L103 88 Z" fill="${d}"/>`
+        + `<rect x="117" y="66" width="5" height="25" rx="1" fill="${d}" ${st}/><rect x="178" y="66" width="5" height="25" rx="1" fill="${d}" ${st}/>`
+        + line('M150 88 Q151 118 143 134', 1.8) + line('M108 92 Q124 112 140 92', 1.8) + line('M160 92 Q176 112 192 92', 1.8)
+        + line('M93 322 L138 322', 1.6, 0.5) + line('M162 322 L207 322', 1.6, 0.5);
+      break;
+    case 'dress':
+      g = line('M124 101 L130 60', 5, 1).replace(ln, c) + line('M176 101 L170 60', 5, 1).replace(ln, c)
+        + `<path d="M114 166 Q150 176 186 166 L232 334 Q150 350 68 334 Z" fill="${c}" ${st}/>`
+        + `<path d="M118 100 L138 100 L150 124 L162 100 L182 100 L186 168 Q150 178 114 168 Z" fill="${c}" ${st}/>`
+        + shade('M168 172 L186 168 L232 334 Q214 338 200 340 Z')
+        + `<path d="M114 162 Q150 172 186 162 L187 176 Q150 186 113 176 Z" fill="${d}"/>`
+        + line('M134 190 L116 334', 1.5, 0.35) + line('M150 192 L150 342', 1.5, 0.35) + line('M166 190 L184 334', 1.5, 0.35);
+      break;
+    case 'puffer':
+      g = `<path d="M98 100 L124 84 L176 84 L202 100 L236 136 L254 300 L226 308 L212 184 L208 184 L208 320 Q150 330 92 320 L92 184 L88 184 L74 308 L46 300 L64 136 Z" fill="${c}" ${st}/>`
+        + shade('M182 184 L208 184 L208 320 Q196 324 182 325 Z')
+        + `<path d="M122 86 L122 60 Q150 52 178 60 L178 86 Q150 96 122 86 Z" fill="${c}" ${st}/>`
+        + [136, 176, 216, 256, 296].map((y) => line(`M94 ${y} Q150 ${y + 10} 206 ${y}`, 1.8, 0.45)).join('')
+        + [180, 220, 260].map((y) => line(`M${66 - (y - 180) / 10} ${y} L88 ${y - 4}`, 1.8, 0.45) + line(`M${234 + (y - 180) / 10} ${y} L212 ${y - 4}`, 1.8, 0.45)).join('')
+        + line('M150 88 L150 324', 3, 0.9)
+        + line('M110 246 L114 280', 2, 0.6) + line('M190 246 L186 280', 2, 0.6);
+      break;
+    case 'sneaker': {
+      shadowY = 300;
+      const sole = lum(c) > 0.85 ? '#e4e1db' : '#f7f6f2';
+      g = `<path d="M50 262 Q48 222 84 214 L128 206 Q150 184 178 186 L206 200 Q226 222 252 230 Q266 236 264 262 Z" fill="${c}" ${st}/>`
+        + `<path d="M140 200 Q160 188 186 192 L182 201 Q160 198 146 207 Z" fill="${d}"/>`
+        + `<path d="M50 262 Q48 232 70 222 L88 230 Q72 240 72 262 Z" fill="#000" opacity=".08"/>`
+        + `<path d="M92 252 Q150 228 214 238 L218 248 Q150 240 96 262 Z" fill="${dark ? lt : d}"/>`
+        + `<path d="M250 232 Q262 236 264 250 L256 252 Q254 240 246 236 Z" fill="${d}"/>`
+        + line('M148 210 L172 222', 3, 0.9) + line('M138 216 L162 229', 3, 0.9) + line('M128 222 L152 236', 3, 0.9)
+        + `<path d="M44 262 L268 262 Q272 284 250 290 L64 290 Q42 288 44 262 Z" fill="${sole}" stroke="#cfcac2" stroke-width="1.6"/>`
+        + `<path d="M50 272 L266 272" stroke="#d8d3cb" stroke-width="1.6"/>`;
+      break;
+    }
+    case 'cap':
+      shadowY = 284;
+      g = `<path d="M84 250 Q86 160 160 156 Q232 160 234 250 Z" fill="${c}" ${st}/>`
+        + `<path d="M190 244 Q262 234 282 262 Q244 276 186 258 Z" fill="${d}" ${st}/>`
+        + line('M160 158 Q150 204 152 250', 1.8, 0.5) + line('M160 158 Q198 196 208 250', 1.8, 0.5) + line('M160 158 Q120 196 112 250', 1.8, 0.5)
+        + `<circle cx="160" cy="157" r="6" fill="${d}"/>`
+        + `<circle cx="132" cy="196" r="2.2" fill="${ln}" opacity=".6"/><circle cx="186" cy="196" r="2.2" fill="${ln}" opacity=".6"/>`;
+      break;
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 400"><rect width="300" height="400" fill="${bg}"/><ellipse cx="150" cy="${shadowY}" rx="100" ry="9" fill="#000" opacity=".07"/>${g}</svg>`;
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+
+// ---------- sample catalogue ----------
+const C = {
+  black: { hex: '#1f1f22', name_uz: 'Qora', name_ru: 'Чёрный' },
+  white: { hex: '#f7f6f2', name_uz: 'Oq', name_ru: 'Белый' },
+  grey: { hex: '#a7a9ac', name_uz: 'Kulrang', name_ru: 'Серый' },
+  navy: { hex: '#26324f', name_uz: 'To‘q ko‘k', name_ru: 'Тёмно-синий' },
+  sage: { hex: '#9caf94', name_uz: 'Shalfey', name_ru: 'Шалфей' },
+  beige: { hex: '#d9c7ae', name_uz: 'Bej', name_ru: 'Бежевый' },
+  olive: { hex: '#6f7552', name_uz: 'Zaytun', name_ru: 'Оливковый' },
+  denim: { hex: '#4a6a94', name_uz: 'Ko‘k', name_ru: 'Синий' },
+  khaki: { hex: '#b8a47e', name_uz: 'Xaki', name_ru: 'Хаки' },
+  cream: { hex: '#efe6d2', name_uz: 'Krem', name_ru: 'Кремовый' },
+  sky: { hex: '#bfd4e8', name_uz: 'Havorang', name_ru: 'Голубой' },
+};
+const BG = ['#ece8e1', '#e4e8eb', '#eae5e9', '#e6eae2', '#efe8df'];
+const ALPHA = ['XS', 'S', 'M', 'L', 'XL', 'XXL'];
+const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => String(a + i));
+
+const SAMPLE = [
+  [1, 'tee', 'Oversize futbolka «Basic»', 'Футболка оверсайз «Basic»', 129000, null, [C.white, C.black, C.sage], ALPHA.slice(1, 5), true,
+    'Qalin 100% paxta (220 g/m²), keng bichim. 40° da yuving, teskarisiga dazmollang.',
+    'Плотный хлопок 100% (220 г/м²), свободный крой. Стирка при 40°, гладить с изнанки.'],
+  [2, 'hoodie', 'Xudi «Cloud»', 'Худи «Cloud»', 289000, 349000, [C.grey, C.navy], ALPHA.slice(1), false,
+    'Ichi yumshoq tukli futer, kapyushon va kenguru cho‘ntak. Erkaklar va ayollar uchun.',
+    'Футер с мягким начёсом, капюшон и карман-кенгуру. Унисекс.'],
+  [3, 'pants', 'Jinsi «Straight 90s»', 'Джинсы «Straight 90s»', 319000, null, [C.denim, C.black], range(28, 36).filter((s) => s !== '35'), false,
+    'To‘g‘ri bichim, o‘rta beli. 100% paxta denim, yuvilganda kirishmaydi.',
+    'Прямой крой, средняя посадка. Деним 100% хлопок, не садится после стирки.'],
+  [4, 'shirt', 'Ko‘ylak «Oxford»', 'Рубашка «Oxford»', 219000, null, [C.white, C.sky], ALPHA.slice(1, 5), false,
+    'Klassik oxford mato, tugmali yoqa. Ishga ham, sayrga ham.',
+    'Классическая ткань оксфорд, воротник на пуговицах. И в офис, и на прогулку.'],
+  [2, 'puffer', 'Kurtka «Puffer»', 'Пуховик «Puffer»', 549000, 690000, [C.black, C.cream], ALPHA.slice(1, 5), true,
+    'Yengil va issiq, −15° gacha. Suv o‘tkazmaydigan mato, baland yoqa.',
+    'Лёгкий и тёплый, до −15°. Водоотталкивающая ткань, высокий воротник.'],
+  [5, 'dress', 'Ko‘ylak «Midi Linen»', 'Платье «Midi Linen»', 359000, null, [C.beige, C.olive], ALPHA.slice(0, 4), true,
+    'Zig‘ir va paxta, midi uzunlik, belbog‘ bilan. Yoz uchun yengil.',
+    'Лён с хлопком, длина миди, с поясом. Лёгкое, для лета.'],
+  [6, 'sneaker', 'Krossovka «Run Lite»', 'Кроссовки «Run Lite»', 459000, null, [C.white, C.black], range(36, 45), false,
+    'Yengil taglik, nafas oladigan to‘r mato. Har kuni kiyish uchun.',
+    'Лёгкая подошва, дышащая сетка. На каждый день.'],
+  [7, 'cap', 'Kepka «Logo»', 'Кепка «Logo»', 89000, null, [C.black, C.beige, C.navy], [], false,
+    'Paxta, orqasida o‘lchamni sozlash tasmasi. Yagona o‘lcham.',
+    'Хлопок, регулируемый ремешок сзади. Единый размер.'],
+  [1, 'polo', 'Polo «Pique»', 'Поло «Pique»', 179000, null, [C.navy, C.white], ALPHA.slice(1), false,
+    'Pike to‘qima, ikki tugmali yoqa.', 'Трикотаж пике, воротник на двух пуговицах.'],
+  [3, 'pants', 'Shim «Chino»', 'Брюки «Chino»', 249000, 299000, [C.khaki, C.beige, C.black], range(28, 36).filter((s) => s !== '35'), false,
+    'Elastan qo‘shilgan paxta, toraygan bichim.', 'Хлопок с эластаном, зауженный крой.'],
+];
+
+function defaults() {
+  const categories = [
+    ['Futbolkalar', 'Футболки'], ['Xudi va kurtkalar', 'Худи и куртки'], ['Shimlar', 'Брюки и джинсы'],
+    ['Ko‘ylaklar', 'Рубашки'], ['Ayollar uchun', 'Для женщин'], ['Poyabzal', 'Обувь'], ['Aksessuarlar', 'Аксессуары'],
+  ].map(([name_uz, name_ru], i) => ({ id: i + 1, name_uz, name_ru, sort: i, visible: true }));
+  const products = SAMPLE.map(([cat, type, name_uz, name_ru, price, old_price, colors, sizes, is_new, desc_uz, desc_ru], i) => ({
+    id: SAMPLE.length - i, category_id: cat, name_uz, name_ru, desc_uz, desc_ru, price, old_price,
+    colors, sizes, is_new, in_stock: type !== 'polo', visible: true, sort: 0,
+    photos: colors.map((col) => garment(type, col.hex, BG[i % BG.length])),
+  }));
+  const settings = {
+    shop_name: 'LIBOS',
+    tagline_uz: 'Kiyim va poyabzal · Toshkent bo‘ylab yetkazib berish',
+    tagline_ru: 'Одежда и обувь · Доставка по Ташкенту',
+    delivery_price: 25000, free_from: 500000,
+    pickup_address: 'Toshkent, Chilonzor tumani',
+    card_number: '8600 0000 0000 0000', card_owner: 'DEMO',
+    channel: '', contact: '', orders_chat: '', post_lang: 'uz', admin_lang: 'uz',
+  };
+  return { categories, products, settings, orders: [], seq: { product: 100, category: 100, order: 1000 } };
+}
+
+// ---------- localStorage "database" ----------
+const KEY = 'shop_demo_db_v1';
+let db;
+function load() {
+  if (db) return db;
+  try { db = JSON.parse(localStorage.getItem(KEY)); } catch { db = null; }
+  if (!db?.products) db = defaults();
+  return db;
+}
+function persist() {
+  try { localStorage.setItem(KEY, JSON.stringify(db)); } catch { /* storage full (big photos) */ }
+}
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export async function demoCatalog() {
+  const d = load();
+  await wait(250);
+  return clone({
+    categories: d.categories.filter((c) => c.visible).sort((a, b) => a.sort - b.sort),
+    products: d.products.filter((p) => p.visible),
+    settings: d.settings,
+  });
+}
+
+export async function demoCall(action, b) {
+  const d = load();
+  await wait(300);
+  const me = { id: 1, first_name: 'Demo' };
+  switch (action) {
+    case 'me':
+      return { admin: true };
+    case 'order': {
+      const o = buildOrder(d.products, d.settings, b);
+      const order = { id: ++d.seq.order, created_at: new Date().toISOString(), tg_user_id: me.id, tg_username: 'demo', ...o };
+      d.orders.unshift(order);
+      persist();
+      return { id: order.id, total: order.total };
+    }
+    case 'my_orders':
+      return { orders: clone(d.orders.filter((o) => o.tg_user_id === me.id)) };
+    case 'admin.data':
+      return clone({ categories: [...d.categories].sort((a, b) => a.sort - b.sort), products: d.products, settings: d.settings });
+    case 'admin.orders':
+      return { orders: clone(d.orders) };
+    case 'admin.set_status': {
+      const o = d.orders.find((x) => x.id === Number(b.id));
+      if (!o || !STATUSES.includes(b.status)) throw new Error('not_found');
+      o.status = b.status;
+      persist();
+      return { order: clone(o) };
+    }
+    case 'admin.save_product': {
+      const p = cleanProduct(b.product || {});
+      let row = d.products.find((x) => x.id === Number(b.product?.id));
+      if (row) Object.assign(row, p);
+      else { row = { id: ++d.seq.product, sort: 0, ...p }; d.products.unshift(row); }
+      persist();
+      return { product: clone(row) };
+    }
+    case 'admin.delete_product':
+      d.products = d.products.filter((x) => x.id !== Number(b.id));
+      persist();
+      return { ok: true };
+    case 'admin.save_category': {
+      const c = cleanCategory(b.category || {});
+      let row = d.categories.find((x) => x.id === Number(b.category?.id));
+      if (row) Object.assign(row, c);
+      else { row = { id: ++d.seq.category, sort: d.categories.length, ...c }; d.categories.push(row); }
+      persist();
+      return { category: clone(row) };
+    }
+    case 'admin.delete_category':
+      d.categories = d.categories.filter((x) => x.id !== Number(b.id));
+      d.products.forEach((p) => { if (p.category_id === Number(b.id)) p.category_id = null; });
+      persist();
+      return { ok: true };
+    case 'admin.sort_categories':
+      (b.ids || []).forEach((id, i) => { const c = d.categories.find((x) => x.id === Number(id)); if (c) c.sort = i; });
+      persist();
+      return { ok: true };
+    case 'admin.save_settings':
+      d.settings = cleanSettings(b.settings || {});
+      persist();
+      return { settings: clone(d.settings) };
+    case 'admin.upload':
+      return { url: `data:${b.type || 'image/jpeg'};base64,${b.data}` };
+    case 'admin.post_product':
+    case 'admin.post_shop':
+      throw new Error('demo_post');
+    default:
+      throw new Error('unknown_action');
+  }
+}

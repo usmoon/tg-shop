@@ -1,0 +1,146 @@
+// Thin wrapper over Telegram.WebApp with fallbacks, so the shop also works in a normal browser.
+const tg = window.Telegram?.WebApp;
+export const inTg = !!tg && !!tg.platform && tg.platform !== 'unknown';
+const ver = (v) => inTg && typeof tg.isVersionAtLeast === 'function' && tg.isVersionAtLeast(v);
+
+export const initData = () => (inTg ? tg.initData : '');
+export const user = () => (inTg ? tg.initDataUnsafe?.user ?? null : null);
+export function startParam() {
+  return (
+    (inTg && tg.initDataUnsafe?.start_param) ||
+    new URLSearchParams(location.search).get('tgWebAppStartParam') ||
+    new URLSearchParams(location.search).get('startapp') ||
+    ''
+  );
+}
+
+export function init() {
+  if (!inTg) return;
+  tg.ready();
+  tg.expand();
+  try { if (ver('7.7')) tg.disableVerticalSwipes(); } catch { /* old client */ }
+}
+
+export function setColors(grouped) {
+  if (!ver('6.1')) return;
+  const key = grouped ? 'secondary_bg_color' : 'bg_color';
+  try {
+    tg.setHeaderColor(key);
+    tg.setBackgroundColor(key);
+    if (ver('7.10')) tg.setBottomBarColor(key);
+  } catch { /* ignore */ }
+}
+
+// ---- Main button: Telegram's native one, or our own fixed button in a browser ----
+let mainCb = null;
+let lastSpec = null;
+export function setMain(spec) {
+  lastSpec = spec;
+  if (inTg && tg.MainButton) {
+    const MB = tg.MainButton;
+    if (mainCb) MB.offClick(mainCb);
+    mainCb = null;
+    if (!spec) { MB.hideProgress?.(); MB.hide(); return; }
+    mainCb = () => { if (!lastSpec?.disabled && !lastSpec?.progress) lastSpec?.onClick?.(); };
+    MB.onClick(mainCb);
+    const p = tg.themeParams || {};
+    MB.setParams({
+      text: String(spec.text).slice(0, 64),
+      is_visible: true,
+      is_active: !spec.disabled,
+      color: spec.disabled ? p.secondary_bg_color || '#e5e5e5' : p.button_color || '#2481cc',
+      text_color: spec.disabled ? p.hint_color || '#999999' : p.button_text_color || '#ffffff',
+    });
+    if (spec.progress) MB.showProgress(false); else MB.hideProgress();
+    return;
+  }
+  const b = document.getElementById('mainbtn');
+  document.body.classList.toggle('has-main', !!spec);
+  if (!spec) { b.hidden = true; b.onclick = null; return; }
+  b.hidden = false;
+  b.textContent = spec.text;
+  b.disabled = !!spec.disabled;
+  b.classList.toggle('loading', !!spec.progress);
+  b.onclick = () => { if (!spec.progress) spec.onClick?.(); };
+}
+
+// ---- Back button ----
+let backCb = null;
+export function setBack(show, cb) {
+  if (!inTg || !tg.BackButton || !ver('6.1')) return;
+  const B = tg.BackButton;
+  if (backCb) B.offClick(backCb);
+  backCb = null;
+  if (show) { backCb = cb; B.onClick(cb); B.show(); } else B.hide();
+}
+export const hasNativeBack = () => inTg && ver('6.1');
+
+// ---- Haptics ----
+const H = () => (ver('6.1') ? tg.HapticFeedback : null);
+export const haptic = {
+  tap: () => H()?.impactOccurred('light'),
+  sel: () => H()?.selectionChanged(),
+  ok: () => H()?.notificationOccurred('success'),
+  err: () => H()?.notificationOccurred('error'),
+};
+
+// ---- Dialogs ----
+export function confirmBox(msg) {
+  return new Promise((resolve) => {
+    if (ver('6.2')) {
+      try { tg.showConfirm(msg, (ok) => resolve(!!ok)); return; } catch { /* popup busy */ }
+    }
+    resolve(window.confirm(msg));
+  });
+}
+export function alertBox(msg) {
+  return new Promise((resolve) => {
+    if (ver('6.2')) {
+      try { tg.showAlert(msg, () => resolve()); return; } catch { /* popup busy */ }
+    }
+    window.alert(msg);
+    resolve();
+  });
+}
+
+export const canRequestPhone = () => ver('6.9');
+export function requestPhone() {
+  return new Promise((resolve) => {
+    if (!ver('6.9')) return resolve(null);
+    try {
+      tg.requestContact((ok, res) => {
+        const c = res?.responseUnsafe?.contact || res?.contact;
+        resolve(ok && c?.phone_number ? c.phone_number : null);
+      });
+    } catch { resolve(null); }
+  });
+}
+
+// Let the bot message the buyer (order confirmation, status updates). Never blocks the order.
+export function ensureWriteAccess() {
+  return new Promise((resolve) => {
+    if (!ver('6.9') || tg.initDataUnsafe?.user?.allows_write_to_pm) return resolve(true);
+    try { tg.requestWriteAccess((ok) => resolve(!!ok)); } catch { resolve(false); }
+  });
+}
+
+export function openLink(url) {
+  if (inTg && /^https:\/\/t\.me\//.test(url) && ver('6.1')) { tg.openTelegramLink(url); return; }
+  if (inTg && /^https?:/.test(url)) { tg.openLink(url); return; }
+  window.open(url, '_blank', 'noopener');
+}
+
+export async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* webview without clipboard API */ }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.cssText = 'position:fixed;opacity:0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { /* ignore */ }
+  ta.remove();
+  return ok;
+}
+
+export function close() { if (inTg) tg.close(); }
