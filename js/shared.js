@@ -1,5 +1,6 @@
-// Rules shared by the demo backend. The Edge Function (supabase/functions/shop/index.ts)
-// repeats the same rules on the server — keep the two in step.
+// Shop rules shared by the storefront and the demo backend. The Edge Function
+// (supabase/functions/shop/index.ts) repeats the same rules on the server; tests/rules.test.ts
+// checks that both give the same answers. Keep the two in step.
 
 const str = (v, max) => String(v ?? '').trim().slice(0, max);
 const int = (v) => {
@@ -7,17 +8,122 @@ const int = (v) => {
   return Number.isFinite(n) && n > 0 ? n : 0;
 };
 const HEX = /^#[0-9a-f]{6}$/i;
+const HTTPS = /^(https:\/\/|data:image\/)/;
 
 export const STATUSES = ['new', 'accepted', 'shipping', 'done', 'canceled'];
+export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
+export const LIMITS = { lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3 };
 export const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
+  'pay_click', 'pay_payme', 'seller_info',
 ];
 
+// ---------- variants and stock ----------
+// A variant is colour × size; its key is "<hex>|<size>" (an empty part when the product has no colours or sizes).
+export const vkey = (hex, size) => `${hex || ''}|${size || ''}`;
+
+// How many of this variant can be bought: the stock count, or Infinity / 0 by the old "in stock" switch.
+export function variantQty(p, hex, size) {
+  if (!p || !p.visible) return 0;
+  if (!p.track_stock) return p.in_stock ? Infinity : 0;
+  return Math.max(0, Number(p.stock?.[vkey(hex, size)]) || 0);
+}
+// Sizes on sale for a colour (all sizes if the product does not count stock).
+export function sizesFor(p, hex) {
+  const sizes = p?.sizes || [];
+  return p?.track_stock ? sizes.filter((s) => variantQty(p, hex, s) > 0) : sizes;
+}
+// Colours that still have something to sell.
+export function colorsFor(p) {
+  const colors = p?.colors || [];
+  if (!p?.track_stock) return colors;
+  return colors.filter((c) => (p.sizes?.length ? p.sizes : ['']).some((s) => variantQty(p, c.hex, s) > 0));
+}
+export function totalStock(p) {
+  if (!p?.track_stock) return p?.in_stock ? Infinity : 0;
+  return Object.values(p.stock || {}).reduce((a, n) => a + (Number(n) || 0), 0);
+}
+export const available = (p) => !!p?.visible && totalStock(p) > 0;
+
+// Photos of a colour: its own list, or one photo per colour by position (older products), or all photos.
+export function photosFor(p, hex) {
+  const c = p?.colors?.find((x) => x.hex === hex);
+  if (c?.photos?.length) return c.photos;
+  const all = p?.photos || [];
+  if (c && p.colors.length > 1 && all.length === p.colors.length) return [all[p.colors.indexOf(c)]];
+  return all;
+}
+
+// Every variant key the product has (used by the stock editor and to validate stock).
+export function variantKeys(p) {
+  const colors = p.colors?.length ? p.colors.map((c) => c.hex) : [''];
+  const sizes = p.sizes?.length ? p.sizes : [''];
+  return colors.flatMap((h) => sizes.map((s) => vkey(h, s)));
+}
+
+// A low-stock warning is due when a variant drops from 3+ to 1–2, or from something to 0.
+export function stockAlerts(moves) {
+  return moves.filter((m) => (m.before > 0 && m.after === 0) || (m.before >= 3 && m.after >= 1 && m.after <= 2));
+}
+
+// ---------- delivery time (Tashkent, UTC+5) ----------
+export const SLOTS = ['10:00 – 14:00', '14:00 – 20:00'];
+const SLOT_END = [14, 20];
+export function deliveryClock(now = Date.now()) {
+  const local = new Date(now + 5 * 3600 * 1000);
+  return {
+    today: local.toISOString().slice(0, 10),
+    tomorrow: new Date(+local + 86400 * 1000).toISOString().slice(0, 10),
+    last: new Date(+local + 30 * 86400 * 1000).toISOString().slice(0, 10),
+    hour: local.getUTCHours(),
+  };
+}
+// A slot can be chosen until it ends; dates go up to 30 days ahead.
+export function slotOpen(date, slot, clock = deliveryClock()) {
+  const i = SLOTS.indexOf(slot);
+  if (i < 0 || !/^\d{4}-\d{2}-\d{2}$/.test(String(date)) || date > clock.last) return false;
+  return date > clock.today || (date === clock.today && clock.hour < SLOT_END[i]);
+}
+export function firstDate(clock = deliveryClock()) {
+  return clock.hour < SLOT_END[SLOTS.length - 1] ? clock.today : clock.tomorrow;
+}
+
+// ---------- phones ----------
+// Uzbek numbers become +998XXXXXXXXX; other countries keep their + code. Returns '' when it is not a phone.
+export function normalizePhone(v) {
+  let p = String(v ?? '').replace(/[\s()\-.]/g, '');
+  if (/^\d{9}$/.test(p)) p = '+998' + p;
+  else if (/^998\d{9}$/.test(p)) p = '+' + p;
+  if (!/^\+[1-9]\d{8,14}$/.test(p)) return '';
+  if (p.startsWith('+998') && p.length !== 13) return '';
+  return p;
+}
+export function cleanCourier(c) {
+  const name = str(c?.name, 64).replace(/\s+/g, ' ');
+  const phone = normalizePhone(c?.phone);
+  if (!name || !/^\p{L}/u.test(name) || !phone) return null;
+  return { name, phone };
+}
+
+// ---------- products, categories, settings ----------
 export function cleanProduct(p) {
   const price = int(p.price);
   const old = int(p.old_price);
-  return {
+  const photos = (Array.isArray(p.photos) ? p.photos : []).map((u) => String(u)).filter((u) => HTTPS.test(u))
+    .filter((u, i, a) => a.indexOf(u) === i).slice(0, LIMITS.photos);
+  const sizes = (Array.isArray(p.sizes) ? p.sizes : [])
+    .map((s) => str(s, 12)).filter(Boolean).filter((s, i, a) => a.indexOf(s) === i).slice(0, LIMITS.sizes);
+  const colors = (Array.isArray(p.colors) ? p.colors : [])
+    .filter((c) => c && HEX.test(c.hex))
+    .map((c) => ({
+      hex: c.hex.toLowerCase(), name_uz: str(c.name_uz, 30), name_ru: str(c.name_ru, 30),
+      photos: (Array.isArray(c.photos) ? c.photos : []).map(String).filter((u) => photos.includes(u))
+        .filter((u, i, a) => a.indexOf(u) === i).slice(0, LIMITS.colorPhotos),
+    }))
+    .filter((c, i, a) => a.findIndex((x) => x.hex === c.hex) === i)
+    .slice(0, LIMITS.colors);
+  const out = {
     category_id: p.category_id ? Number(p.category_id) : null,
     name_uz: str(p.name_uz, 120),
     name_ru: str(p.name_ru, 120),
@@ -25,18 +131,20 @@ export function cleanProduct(p) {
     desc_ru: str(p.desc_ru, 2000),
     price,
     old_price: old > price ? old : null,
-    sizes: (Array.isArray(p.sizes) ? p.sizes : [])
-      .map((s) => str(s, 12)).filter(Boolean).filter((s, i, a) => a.indexOf(s) === i).slice(0, 24),
-    colors: (Array.isArray(p.colors) ? p.colors : [])
-      .filter((c) => c && HEX.test(c.hex))
-      .map((c) => ({ hex: c.hex.toLowerCase(), name_uz: str(c.name_uz, 30), name_ru: str(c.name_ru, 30) }))
-      .filter((c, i, a) => a.findIndex((x) => x.hex === c.hex) === i)
-      .slice(0, 12),
-    photos: (Array.isArray(p.photos) ? p.photos : []).map((u) => String(u)).filter(Boolean).slice(0, 10),
+    sizes, colors, photos,
     in_stock: p.in_stock !== false,
     visible: p.visible !== false,
     is_new: !!p.is_new,
+    track_stock: !!p.track_stock,
+    stock: {},
   };
+  if (out.track_stock) {
+    for (const k of variantKeys(out)) {
+      const n = Math.floor(Number(p.stock?.[k]));
+      out.stock[k] = Number.isFinite(n) ? Math.max(0, Math.min(LIMITS.stock, n)) : 0;
+    }
+  }
+  return out;
 }
 
 export function cleanCategory(c) {
@@ -49,7 +157,8 @@ export function cleanSettings(s) {
     if (k === 'delivery_price' || k === 'free_from') out[k] = int(s[k]);
     else if (k === 'post_lang') out[k] = ['uz', 'ru', 'both'].includes(s[k]) ? s[k] : 'uz';
     else if (k === 'admin_lang') out[k] = s[k] === 'ru' ? 'ru' : 'uz';
-    else out[k] = str(s[k], k.startsWith('tagline') ? 140 : 120);
+    else if (k === 'pay_click' || k === 'pay_payme') out[k] = s[k] !== false;
+    else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
   return out;
 }
@@ -60,16 +169,25 @@ export function deliveryCost(settings, method, subtotal) {
   const freeFrom = int(settings.free_from);
   return freeFrom && subtotal >= freeFrom ? 0 : price;
 }
+export function paymentsFor(settings) {
+  return PAYMENTS.filter((m) => m === 'cash' || (m === 'card' && settings.card_number)
+    || (m === 'click' && settings.pay_click !== false) || (m === 'payme' && settings.pay_payme !== false));
+}
 
-// Builds a priced order from the buyer's cart. Prices always come from the catalogue, never the client.
-export function buildOrder(products, settings, body) {
-  const items = (Array.isArray(body.items) ? body.items : []).slice(0, 50);
+// ---------- the order ----------
+// Builds a priced order from the buyer's cart. Prices and stock always come from the catalogue, never
+// from the client. The database checks prices and takes the stock again in the same transaction.
+export function buildOrder(products, settings, body, clock = deliveryClock()) {
+  const items = (Array.isArray(body.items) ? body.items : []);
   if (!items.length) throw new Error('empty');
+  if (items.length > LIMITS.lines) throw new Error('limit');
   const lines = [];
+  const seen = new Set();
   for (const it of items) {
     const p = products.find((x) => x.id === Number(it.id));
-    if (!p || !p.visible || !p.in_stock) throw new Error('unavailable');
-    const qty = Math.max(1, Math.min(99, Math.floor(Number(it.qty) || 1)));
+    if (!p || !p.visible) throw new Error('unavailable');
+    const qty = Math.floor(Number(it.qty));
+    if (!(qty >= 1 && qty <= LIMITS.qty)) throw new Error('limit');
     let size = null;
     if (p.sizes?.length) {
       if (!p.sizes.includes(it.size)) throw new Error('unavailable');
@@ -77,30 +195,39 @@ export function buildOrder(products, settings, body) {
     }
     let color = null;
     if (p.colors?.length) {
-      color = p.colors.find((c) => c.hex === it.color) || p.colors[0];
+      color = p.colors.find((c) => c.hex === it.color);
+      if (!color) throw new Error('unavailable');
     }
-    // One photo per colour → use the photo of the chosen colour.
-    const ci = color && p.colors.length > 1 && p.photos?.length === p.colors.length ? p.colors.indexOf(color) : 0;
+    const key = vkey(color?.hex, size);
+    if (seen.has(`${p.id}/${key}`)) throw new Error('unavailable');
+    seen.add(`${p.id}/${key}`);
+    if (variantQty(p, color?.hex, size) < qty) throw new Error('unavailable');
     lines.push({
       id: p.id, name_uz: p.name_uz, name_ru: p.name_ru, size,
       color: color ? { hex: color.hex, name_uz: color.name_uz, name_ru: color.name_ru } : null,
-      qty, price: p.price, photo: p.photos?.[ci] || null,
+      qty, price: p.price, photo: photosFor(p, color?.hex)[0] || null, key, tracked: !!p.track_stock,
     });
   }
   const c = body.customer || {};
   const delivery = c.delivery === 'pickup' && settings.pickup_address ? 'pickup' : 'courier';
-  const payment = c.payment === 'card' && settings.card_number ? 'card' : 'cash';
+  const payment = paymentsFor(settings).includes(c.payment) ? c.payment : 'cash';
   const customer_name = str(c.name, 80);
-  const phone = str(c.phone, 30);
+  const phone = normalizePhone(c.phone);
   const address = delivery === 'courier' ? str(c.address, 300) : '';
+  const loc = c.location;
+  const location = loc && Number.isFinite(loc.lat) && Number.isFinite(loc.lon) && Math.abs(loc.lat) <= 90 && Math.abs(loc.lon) <= 180
+    ? { lat: Math.round(loc.lat * 1e6) / 1e6, lon: Math.round(loc.lon * 1e6) / 1e6 } : null;
   if (!customer_name) throw new Error('name');
-  if (phone.replace(/\D/g, '').length < 9) throw new Error('phone');
-  if (delivery === 'courier' && !address) throw new Error('address');
+  if (!phone) throw new Error('phone');
+  if (delivery === 'courier' && address.length < 3 && !location) throw new Error('address');
+  if (!slotOpen(c.date, c.slot, clock)) throw new Error('slot');
   const subtotal = lines.reduce((a, l) => a + l.price * l.qty, 0);
   const delivery_price = deliveryCost(settings, delivery, subtotal);
   return {
     lang: body.lang === 'ru' ? 'ru' : 'uz',
+    nonce: /^[\w-]{8,64}$/.test(String(body.nonce || '')) ? String(body.nonce) : null,
     customer_name, phone, delivery, address, comment: str(c.comment, 500), payment,
+    delivery_date: c.date, delivery_slot: c.slot, contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
     items: lines, subtotal, delivery_price, total: subtotal + delivery_price, status: 'new',
   };
 }

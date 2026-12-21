@@ -1,0 +1,211 @@
+// The storefront (js/shared.js) and the server (Edge Function) must apply the same rules.
+// Run: deno test -A tests/
+import { assert, assertEquals, assertThrows } from 'jsr:@std/assert@1';
+import * as web from '../js/shared.js';
+
+Deno.env.set('SHOP_TEST', '1');
+Deno.env.set('TELEGRAM_BOT_TOKEN', '123456:TEST_TOKEN_abcdefghijklmnopqrstuvwxyz');
+const srv = await import('../supabase/functions/shop/index.ts');
+
+const sides = [['shared.js', web], ['server', srv]] as const;
+// deno-lint-ignore no-explicit-any
+type Any = any;
+
+const shirt = {
+  id: 1, visible: true, in_stock: true, track_stock: true, price: 100000, name_uz: 'Ko‘ylak', name_ru: 'Рубашка',
+  sizes: ['M', 'L'],
+  colors: [
+    { hex: '#111111', name_uz: 'Qora', name_ru: 'Чёрный', photos: ['https://x/b1.jpg', 'https://x/b2.jpg'] },
+    { hex: '#eeeeee', name_uz: 'Oq', name_ru: 'Белый', photos: [] },
+  ],
+  photos: ['https://x/b1.jpg', 'https://x/b2.jpg', 'https://x/w.jpg'],
+  stock: { '#111111|M': 2, '#111111|L': 0, '#eeeeee|M': 0, '#eeeeee|L': 0 },
+};
+const bag = { id: 2, visible: true, in_stock: true, track_stock: false, price: 50000, name_uz: 'Sumka', name_ru: 'Сумка', sizes: [], colors: [], photos: [], stock: {} };
+const settings = { delivery_price: 30000, free_from: 500000, pickup_address: 'Chilonzor', card_number: '8600', pay_click: true, pay_payme: false };
+const clock = { today: '2026-12-22', tomorrow: '2026-12-23', last: '2027-01-21', hour: 15 };
+const body = (over: Any = {}, customer: Any = {}) => ({
+  lang: 'ru', nonce: 'abcdef12-3456', items: [{ id: 1, size: 'M', color: '#111111', qty: 2 }, { id: 2, qty: 1 }],
+  customer: { name: ' Ali ', phone: '90 123 45 67', delivery: 'courier', address: 'Tashkent, Amir Temur 1', payment: 'click',
+    date: '2026-12-23', slot: '10:00 – 14:00', contact: 'telegram', location: { lat: 41.3111119, lon: 69.2797779 }, ...customer },
+  ...over,
+});
+const code = (fn: () => unknown) => {
+  try { fn(); } catch (e) { return (e as Error).message; }
+  return 'ok';
+};
+
+Deno.test('the same order comes out of both sides', () => {
+  const [a, b] = sides.map(([, m]) => (m as Any).buildOrder([shirt, bag], settings, body(), clock));
+  assertEquals(a, b);
+  assertEquals(a.phone, '+998901234567');
+  assertEquals(a.customer_name, 'Ali');
+  assertEquals(a.items[0].key, '#111111|M');
+  assertEquals(a.items[0].tracked, true);
+  assertEquals(a.items[0].photo, 'https://x/b1.jpg');
+  assertEquals(a.items[1].key, '|');
+  assertEquals(a.items[1].tracked, false);
+  assertEquals([a.subtotal, a.delivery_price, a.total], [250000, 30000, 280000]);
+  assertEquals(a.payment, 'click');
+  assertEquals(a.contact_method, 'telegram');
+  assertEquals(a.location, { lat: 41.311112, lon: 69.279778 });
+  assertEquals(a.nonce, 'abcdef12-3456');
+});
+
+Deno.test('both sides refuse the same bad orders', () => {
+  const cases: [Any, string][] = [
+    [body({ items: [] }), 'empty'],
+    [body({ items: [{ id: 1, size: 'L', color: '#111111', qty: 1 }] }), 'unavailable'], // sold out
+    [body({ items: [{ id: 1, size: 'M', color: '#111111', qty: 3 }] }), 'unavailable'], // only 2 left
+    [body({ items: [{ id: 1, size: 'M', color: '#123456', qty: 1 }] }), 'unavailable'], // no such colour
+    [body({ items: [{ id: 1, size: 'M', color: '#111111', qty: 1 }, { id: 1, size: 'M', color: '#111111', qty: 1 }] }), 'unavailable'],
+    [body({ items: [{ id: 2, qty: 100 }] }), 'limit'],
+    [body({ items: Array.from({ length: 51 }, () => ({ id: 2, qty: 1 })) }), 'limit'],
+    [body({}, { name: '  ' }), 'name'],
+    [body({}, { phone: '12345' }), 'phone'],
+    [body({}, { phone: '+998 90 123 45' }), 'phone'],
+    [body({}, { address: '', location: null }), 'address'],
+    [body({}, { date: '2026-12-22', slot: '10:00 – 14:00' }), 'slot'], // today's morning slot is over at 15:00
+    [body({}, { date: '2026-12-21' }), 'slot'],
+    [body({}, { date: '2027-02-01' }), 'slot'], // more than 30 days ahead
+    [body({}, { slot: '09:00 – 10:00' }), 'slot'],
+  ];
+  for (const [b, want] of cases) {
+    for (const [name, m] of sides) assertEquals(code(() => (m as Any).buildOrder([shirt, bag], settings, b, clock)), want, `${name}: ${want}`);
+  }
+});
+
+Deno.test('fallbacks: payment, pickup, location instead of address, bad nonce', () => {
+  for (const [, m] of sides) {
+    const M = m as Any;
+    assertEquals(M.buildOrder([shirt, bag], settings, body({}, { payment: 'payme' }), clock).payment, 'cash'); // Payme is off
+    assertEquals(M.buildOrder([shirt, bag], { ...settings, card_number: '' }, body({}, { payment: 'card' }), clock).payment, 'cash');
+    const p = M.buildOrder([shirt, bag], settings, body({}, { delivery: 'pickup', address: 'x' }), clock);
+    assertEquals([p.delivery, p.address, p.delivery_price], ['pickup', '', 0]);
+    assertEquals(M.buildOrder([shirt, bag], settings, body({}, { address: '' }), clock).address, '');
+    assertEquals(M.buildOrder([shirt, bag], settings, body({ nonce: 'x y' }), clock).nonce, null);
+    assertEquals(M.buildOrder([shirt, bag], settings, body({}, { date: '2026-12-22', slot: '14:00 – 20:00' }), clock).delivery_slot, '14:00 – 20:00');
+  }
+});
+
+Deno.test('phones and couriers', () => {
+  const phones: [string, string][] = [
+    ['901234567', '+998901234567'], ['+998 (90) 123-45-67', '+998901234567'], ['998901234567', '+998901234567'],
+    ['+7 916 123 45 67', '+79161234567'], ['+99890123456', ''], ['12345', ''], ['', ''], ['+0123456789', ''],
+  ];
+  for (const [, m] of sides) {
+    for (const [inp, out] of phones) assertEquals((m as Any).normalizePhone(inp), out, inp);
+    assertEquals((m as Any).cleanCourier({ name: ' Aziz  Karimov ', phone: '90 000 00 00' }), { name: 'Aziz Karimov', phone: '+998900000000' });
+    assertEquals((m as Any).cleanCourier({ name: '123', phone: '900000000' }), null);
+    assertEquals((m as Any).cleanCourier({ name: 'Aziz', phone: '1' }), null);
+  }
+});
+
+Deno.test('product cleaning keeps stock only for real variants and colour photos from the product', () => {
+  const input = {
+    ...shirt, track_stock: true, price: '120 000', old_price: '100000', photos: [...shirt.photos, 'http://insecure/x.jpg'],
+    colors: [...shirt.colors, { hex: '#111111', name_uz: 'dup' }, { hex: 'red' }],
+    stock: { '#111111|M': 5, '#111111|L': -3, '#eeeeee|M': 2.7, '#eeeeee|XXL': 9, 'junk': 1 },
+  };
+  const [a, b] = sides.map(([, m]) => (m as Any).cleanProduct(input));
+  assertEquals(a, b);
+  assertEquals(a.price, 120000);
+  assertEquals(a.old_price, null); // not higher than the price
+  assertEquals(a.colors.length, 2);
+  assertEquals(a.photos.length, 3);
+  assertEquals(a.stock, { '#111111|M': 5, '#111111|L': 0, '#eeeeee|M': 2, '#eeeeee|L': 0 });
+  assertEquals(sides.map(([, m]) => (m as Any).cleanProduct({ ...input, track_stock: false }).stock), [{}, {}]);
+});
+
+Deno.test('variant availability and photos', () => {
+  assertEquals(web.sizesFor(shirt, '#111111'), ['M']);
+  assertEquals(web.colorsFor(shirt).map((c: Any) => c.hex), ['#111111']);
+  assertEquals(web.totalStock(shirt), 2);
+  assertEquals(web.variantQty(bag, '', ''), Infinity);
+  assertEquals(web.variantQty({ ...bag, in_stock: false }, '', ''), 0);
+  for (const [, m] of sides) {
+    assertEquals((m as Any).photosFor(shirt, '#111111'), ['https://x/b1.jpg', 'https://x/b2.jpg']);
+    assertEquals((m as Any).photosFor(shirt, '#eeeeee'), shirt.photos);
+    const old = { colors: [{ hex: '#1' }, { hex: '#2' }], photos: ['a', 'b'] };
+    assertEquals((m as Any).photosFor(old, '#2'), ['b']);
+  }
+});
+
+Deno.test('low-stock warnings: 3+ → 1–2 and → 0, once', () => {
+  const moves = [
+    { before: 5, after: 2 }, { before: 3, after: 1 }, { before: 2, after: 1 }, { before: 1, after: 0 },
+    { before: 4, after: 3 }, { before: 0, after: 0 }, { before: 9, after: 0 },
+  ];
+  for (const [, m] of sides) {
+    assertEquals((m as Any).stockAlerts(moves), [moves[0], moves[1], moves[3], moves[6]]);
+  }
+});
+
+Deno.test('Tashkent delivery clock and slots', () => {
+  for (const [, m] of sides) {
+    const M = m as Any;
+    const c = M.deliveryClock(Date.parse('2026-12-22T14:30:00Z')); // 19:30 in Tashkent
+    assertEquals([c.today, c.tomorrow, c.hour], ['2026-12-22', '2026-12-23', 19]);
+    assert(M.slotOpen('2026-12-22', '14:00 – 20:00', c));
+    assert(!M.slotOpen('2026-12-22', '10:00 – 14:00', c));
+    const late = M.deliveryClock(Date.parse('2026-12-22T15:30:00Z')); // 20:30 → today is over
+    assert(!M.slotOpen('2026-12-22', '14:00 – 20:00', late));
+    assertEquals(late.today, '2026-12-22');
+  }
+  assertEquals(web.firstDate({ today: 'T', tomorrow: 'M', last: 'Z', hour: 21 }), 'M');
+  assertEquals(web.firstDate({ today: 'T', tomorrow: 'M', last: 'Z', hour: 19 }), 'T');
+});
+
+Deno.test('settings: Click and Payme are on unless switched off; payments follow the settings', () => {
+  for (const [, m] of sides) {
+    const M = m as Any;
+    const s = M.cleanSettings({ delivery_price: '25 000', pay_payme: false, seller_info: 'x'.repeat(500) });
+    assertEquals([s.delivery_price, s.pay_click, s.pay_payme, s.seller_info.length], [25000, true, false, 400]);
+    assertEquals(M.paymentsFor(s), ['cash', 'click']);
+    assertEquals(M.paymentsFor({ ...s, card_number: '8600' }), ['cash', 'card', 'click']);
+  }
+});
+
+Deno.test('Telegram signature: valid, forged, expired; admin sessions are checked by age', async () => {
+  const token = '123456:TEST_TOKEN_abcdefghijklmnopqrstuvwxyz';
+  const enc = new TextEncoder();
+  const hmac = async (key: BufferSource, msg: string) => {
+    const k = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return new Uint8Array(await crypto.subtle.sign('HMAC', k, enc.encode(msg)));
+  };
+  const hex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  async function sign(id: number, ageSec: number) {
+    const auth_date = String(Math.floor(Date.now() / 1000) - ageSec);
+    const user = JSON.stringify({ id, first_name: 'T' });
+    const secret = await hmac(enc.encode('WebAppData'), token);
+    const hash = hex(await hmac(secret, `auth_date=${auth_date}\nuser=${user}`));
+    return new URLSearchParams({ auth_date, user, hash }).toString();
+  }
+  const ok = await srv.verifyInitData(await sign(42, 10), token);
+  assertEquals(ok?.user.id, 42);
+  assert(ok!.age >= 10 && ok!.age < 3600);
+  const old = await srv.verifyInitData(await sign(42, 7200), token); // fine for a buyer, too old for admin actions
+  assert(old && old.age > 3600);
+  assertEquals(await srv.verifyInitData(await sign(42, 90000), token), null);
+  const forged = (await sign(43, 10)).replace('43', '42');
+  assertEquals(await srv.verifyInitData(forged, token), null);
+  assertEquals(await srv.verifyInitData((await sign(42, 10)) + '&user=1', token), null);
+  assertEquals(await srv.verifyInitData('', token), null);
+});
+
+Deno.test('the team message has the time, map, contact way and payment', () => {
+  const o = {
+    id: 1001, status: 'shipping', paid: true, customer_name: 'Ali <b>', tg_username: 'ali', tg_user_id: 7, phone: '+998901234567',
+    contact_method: 'telegram', delivery: 'courier', address: 'Amir Temur 1', location: { lat: 41.3, lon: 69.2 },
+    delivery_date: '2026-12-23', delivery_slot: '10:00 – 14:00', payment: 'click', comment: '',
+    courier: { name: 'Aziz', phone: '+998900000000' },
+    items: [{ name_ru: 'Рубашка', name_uz: 'Ko‘ylak', size: 'M', color: { name_ru: 'Чёрный' }, qty: 2, price: 100000 }],
+    subtotal: 200000, delivery_price: 30000, total: 230000,
+  };
+  const ru = srv.orderText(o, 'ru');
+  for (const part of ['Передан курьеру', '💰 Оплачен', 'Связь: написать в Telegram', '23.12.2026 · 10:00 – 14:00',
+    'maps.google.com/?q=41.3,69.2', 'Click — по согласованию', 'Aziz · +998900000000', 'Ali &lt;b&gt;', '230 000 сум']) {
+    assert(ru.includes(part), part);
+  }
+  assert(srv.orderText({ ...o, status: 'new', paid: false, location: null, courier: null }, 'uz').includes('To‘lanmagan'));
+});
