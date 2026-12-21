@@ -82,7 +82,7 @@ export function installAdmin(ctx) {
   V.admin = {
     title: () => t('admin'),
     html() {
-      const tabs = isOwner() ? `<nav class="chips">${OWNER_TABS.map(([k, label]) => {
+      const tabs = isOwner() ? `<nav class="chips adm-tabs">${OWNER_TABS.map(([k, label]) => {
         const n = k === 'orders' ? S.adm.newCount : 0;
         return `<button class="chip${S.adm.tab === k ? ' on' : ''}" data-act="adm-tab" data-v="${k}">${t(label)}${k === 'orders' ? `<span class="cnt">${n || ''}</span>` : ''}</button>`;
       }).join('')}</nav>` : '';
