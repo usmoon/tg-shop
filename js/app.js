@@ -1,4 +1,5 @@
-// Storefront screens: catalogue → product → cart → checkout → done, plus "my orders".
+// Storefront: four tabs (catalogue, favourites, cart, profile), a product sheet over them,
+// and inner screens (checkout, done, admin) that hide the tabs and use Telegram's main button.
 import { t, lang, setLang, L, money, fmt } from './i18n.js';
 import * as TG from './tg.js';
 import * as api from './api.js';
@@ -7,6 +8,8 @@ import { deliveryCost } from './shared.js';
 import { installAdmin } from './admin.js';
 
 const root = document.getElementById('app');
+const tabsEl = document.getElementById('tabs');
+const sheetEl = document.getElementById('sheet');
 const V = {}; // views
 const A = {}; // click actions (data-act)
 
@@ -15,11 +18,12 @@ const S = {
   loadErr: null,
   cat: null,
   q: '',
-  searchOpen: false,
   cart: readJSON('shop_cart_v1', []),
+  favs: readJSON('shop_fav_v1', []),
   stack: [{ name: 'home' }],
   homeY: 0,
   admin: false,
+  sheet: null, // { id, fresh } while the product sheet is open
   sel: {},
   form: {},
   sending: false,
@@ -61,9 +65,11 @@ function errText(e) {
 const prod = (id) => S.catalog?.products.find((p) => p.id === Number(id));
 const settings = () => S.catalog?.settings || {};
 const colorOf = (p, hex) => p?.colors?.find((c) => c.hex === hex);
+const discount = (p) => (p.old_price > p.price ? Math.round((1 - p.price / p.old_price) * 100) : 0);
 
-// ---------- cart ----------
+// ---------- cart & favourites ----------
 const saveCart = () => localStorage.setItem('shop_cart_v1', JSON.stringify(S.cart));
+const saveFavs = () => localStorage.setItem('shop_fav_v1', JSON.stringify(S.favs));
 function cartLines() {
   return S.cart.map((it) => {
     const p = prod(it.id);
@@ -74,8 +80,19 @@ function cartLines() {
 const cartCount = () => cartLines().reduce((a, l) => a + (l.ok ? l.qty : 0), 0);
 const subtotal = () => cartLines().reduce((a, l) => a + l.sum, 0);
 
+function putInCart(p, size, color) {
+  const key = [p.id, size || '', color || ''].join('|');
+  const ex = S.cart.find((i) => i.key === key);
+  if (ex) ex.qty = Math.min(99, ex.qty + 1);
+  else S.cart.push({ key, id: p.id, size, color, qty: 1 });
+  saveCart();
+}
+
 // ---------- navigation ----------
+const TABS = [['home', 'catalog', 'grid'], ['favs', 'favs', 'heart'], ['cart', 'cart', 'bag'], ['profile', 'profile', 'user']];
 const cur = () => S.stack[S.stack.length - 1];
+const onTabs = () => S.stack.length === 1;
+
 function go(name, params = {}) {
   if (cur().name === 'home') S.homeY = window.scrollY;
   S.stack.push({ name, ...params });
@@ -91,6 +108,14 @@ function reset(name, params) {
   if (name) S.stack.push({ name, ...params });
   render(0);
 }
+function openTab(name) {
+  if (S.sheet) closeSheet(true);
+  const same = onTabs() && cur().name === name;
+  if (cur().name === 'home') S.homeY = window.scrollY;
+  S.stack = [{ name }];
+  if (name === 'profile' && !same) loadMyOrders();
+  render(same || name !== 'home' ? 0 : S.homeY);
+}
 
 // render(y): y = scroll position to jump to (navigation); undefined = keep position (refresh in place).
 function render(y) {
@@ -98,28 +123,65 @@ function render(y) {
   const v = V[r.name] || V.home;
   const keepY = y ?? window.scrollY;
   const chipsX = root.querySelector('.chips')?.scrollLeft || 0;
-  document.body.classList.toggle('grouped', !!v.grouped);
-  const nav = S.stack.length > 1 && !TG.hasNativeBack()
+  const nav = !onTabs() && !TG.hasNativeBack()
     ? `<div class="navbar"><button class="ibtn" data-act="back" aria-label="${t('back')}">${icon.back}</button><span class="nav-title">${esc(v.title ? v.title(r) : '')}</span></div>`
     : '';
-  root.innerHTML = nav + v.html(r);
-  TG.setColors(!!v.grouped);
-  TG.setBack(S.stack.length > 1, back);
-  updateMain();
+  root.innerHTML = nav + (onTabs() ? topBar() : '') + v.html(r);
+  renderTabs();
+  syncChrome();
   if (y === undefined) { const c = root.querySelector('.chips'); if (c) c.scrollLeft = chipsX; }
   v.after?.(r);
   window.scrollTo(0, keepY);
 }
+
+// Telegram back button and main button follow the screen and the sheet.
+function syncChrome() {
+  TG.setBack(S.stack.length > 1 || !!S.sheet, () => (S.sheet ? closeSheet() : back()));
+  updateMain();
+}
 function updateMain() {
   const r = cur();
-  TG.setMain((V[r.name] || V.home).main?.(r) || null);
+  TG.setMain(S.sheet ? null : (V[r.name] || V.home).main?.(r) || null);
+}
+
+function renderTabs() {
+  const show = onTabs();
+  document.body.classList.toggle('has-tabs', show);
+  tabsEl.hidden = !show;
+  if (!show) { tabsEl.innerHTML = ''; return; }
+  const n = cartCount();
+  tabsEl.innerHTML = TABS.map(([k, label, ic]) => {
+    const on = cur().name === k;
+    return `<button class="${on ? 'on' : ''}" data-act="tab" data-v="${k}"${on ? ' aria-current="page"' : ''}>
+      ${icon[ic]}${k === 'cart' && n ? `<sup>${n}</sup>` : ''}<span>${t(label)}</span></button>`;
+  }).join('');
+}
+
+function initials(name) {
+  const w = String(name).replace(/[^\p{L}\p{N}\s]/gu, '').trim().split(/\s+/).filter(Boolean);
+  if (!w.length) return '';
+  return (w.length > 1 ? w[0][0] + w[1][0] : w[0][0]).toUpperCase();
+}
+
+function topBar() {
+  const langs = ['ru', 'uz'].map((l) =>
+    `<button class="${lang() === l ? 'on' : ''}" data-act="lang" data-v="${l}" aria-pressed="${lang() === l}">${l.toUpperCase()}</button>`).join('');
+  if (!S.catalog) {
+    return `<header class="top"><div class="logo"><div class="skel" style="width:46px;height:46px"></div><div class="skel" style="width:110px;height:16px"></div></div><div class="langs">${langs}</div></header>`;
+  }
+  const name = settings().shop_name || t('shop');
+  return `<header class="top">
+    <button class="logo" data-act="tab" data-v="home" aria-label="${esc(name)}"><span class="mono" aria-hidden="true">${esc(initials(name))}</span><span class="word">${esc(name)}</span></button>
+    <div class="langs" role="group" aria-label="Til / Язык">${langs}</div>
+  </header>${api.isDemo ? `<div class="demo-bar">${t('demo')}</div>` : ''}`;
 }
 
 const spinner = () => '<div class="spinner"><i></i></div>';
 const emptyBlock = (ic, title, hint = '', btn = '') =>
   `<div class="empty">${ic}<h2>${esc(title)}</h2>${hint ? `<p>${esc(hint)}</p>` : ''}${btn}</div>`;
+const pageTitle = (s) => `<h1 class="page-title">${esc(s)}</h1>`;
 
-// ---------- home ----------
+// ---------- catalogue ----------
 function filtered() {
   let ps = S.catalog.products;
   if (S.cat === 'sale') ps = ps.filter((p) => p.old_price > p.price);
@@ -129,17 +191,32 @@ function filtered() {
   return [...ps].sort((a, b) => Number(b.in_stock) - Number(a.in_stock));
 }
 
+const heartBtn = (id) => {
+  const on = S.favs.includes(id);
+  return `<button class="round heart" data-act="fav" data-id="${id}" aria-pressed="${on}" aria-label="${t(on ? 'favRemove' : 'favAdd')}">${on ? icon.heartOn : icon.heart}</button>`;
+};
+
 function card(p) {
-  const off = p.old_price > p.price ? Math.round((1 - p.price / p.old_price) * 100) : 0;
+  const off = discount(p);
+  const name = L(p, 'name');
   const img = p.photos?.[0]
     ? `<img src="${esc(p.photos[0])}" loading="lazy" alt="">`
     : `<div class="noimg">${icon.image}</div>`;
   const badge = off ? `<span class="badge sale">−${off}%</span>` : p.is_new ? `<span class="badge">${t('isNew')}</span>` : '';
-  return `<button class="card${p.in_stock ? '' : ' is-out'}" data-act="open" data-id="${p.id}">
-    <div class="card-img">${img}${badge}${p.in_stock ? '' : `<span class="out">${t('out')}</span>`}</div>
-    <div class="card-name">${esc(L(p, 'name'))}</div>
-    <div class="card-price">${money(p.price)}${off ? `<s>${fmt(p.old_price)}</s>` : ''}</div>
-  </button>`;
+  const tones = p.colors?.length > 1
+    ? `<div class="tones">${p.colors.slice(0, 6).map((c) => `<i style="background:${esc(c.hex)}" title="${esc(L(c, 'name'))}"></i>`).join('')}</div>`
+    : '';
+  return `<article class="card${p.in_stock ? '' : ' is-out'}">
+    <div class="photo-wrap"><button class="photo" data-act="open" data-id="${p.id}" aria-label="${esc(name)}">${img}</button>${badge}${heartBtn(p.id)}</div>
+    <button class="title" data-act="open" data-id="${p.id}"><span>${esc(name)}</span></button>
+    ${tones}
+    <div class="price-row">
+      <div class="price">${money(p.price)}${off ? `<s>${fmt(p.old_price)}</s>` : ''}</div>
+      ${p.in_stock
+        ? `<button class="plus" data-act="quick" data-id="${p.id}" aria-label="${t('addCart')}">${icon.plus}</button>`
+        : `<span class="out-sm">${t('out')}</span>`}
+    </div>
+  </article>`;
 }
 
 function gridHTML() {
@@ -152,42 +229,42 @@ function gridHTML() {
   return `<div class="grid">${ps.map(card).join('')}</div>`;
 }
 
+// The banner shows the first category that has a product with a photo.
+function heroHTML() {
+  const s = settings();
+  const tagline = lang() === 'ru' ? s.tagline_ru || s.tagline_uz : s.tagline_uz || s.tagline_ru;
+  const withPhoto = S.catalog.products.filter((p) => p.in_stock && p.photos?.length);
+  let cat = null;
+  let img = withPhoto[0]?.photos[0] || '';
+  for (const c of S.catalog.categories) {
+    const p = withPhoto.find((x) => x.category_id === c.id);
+    if (p) { cat = c; img = p.photos[0]; break; }
+  }
+  return `<section class="hero">
+    ${img ? `<img src="${esc(img)}" alt="">` : ''}
+    <small>${esc(tagline || t('collection'))}</small>
+    <strong>${esc(cat ? L(cat, 'name') : s.shop_name || t('shop'))}</strong>
+    ${cat ? `<button data-act="hero" data-id="${cat.id}">${t('viewModels')}${icon.arrow}</button>` : ''}
+  </section>`;
+}
+
 V.home = {
   html() {
     if (S.loadErr) {
       return emptyBlock(icon.x, t('err'), errText(S.loadErr), `<button class="btn" data-act="reload">${t('retry')}</button>`);
     }
     if (!S.catalog) {
-      const sk = Array.from({ length: 6 }, () => '<div><div class="skel" style="aspect-ratio:3/4"></div><div class="skel" style="height:14px;margin-top:10px;width:80%"></div><div class="skel" style="height:14px;margin-top:6px;width:45%"></div></div>').join('');
-      return `<div class="hdr"><div class="skel" style="height:26px;width:150px"></div></div><div class="grid" style="margin-top:52px">${sk}</div>`;
+      const sk = Array.from({ length: 4 }, () => '<div><div class="skel" style="aspect-ratio:.89"></div><div class="skel" style="height:14px;margin-top:10px;width:80%"></div><div class="skel" style="height:14px;margin-top:8px;width:50%"></div></div>').join('');
+      return `<div class="skel" style="margin:0 var(--pad);height:200px"></div><div class="skel" style="margin:18px var(--pad);height:47px"></div><div class="grid">${sk}</div>`;
     }
-    const s = settings();
-    const tagline = lang() === 'ru' ? s.tagline_ru || s.tagline_uz : s.tagline_uz || s.tagline_ru;
     const all = S.catalog.products;
     const cats = S.catalog.categories.filter((c) => all.some((p) => p.category_id === c.id));
     const hasSale = all.some((p) => p.old_price > p.price);
     const chip = (v, label) => `<button class="chip${S.cat === v ? ' on' : ''}" data-act="cat" data-v="${v ?? ''}">${esc(label)}</button>`;
-    return `
-      ${api.isDemo ? `<div class="demo-bar">${t('demo')}</div>` : ''}
-      <header class="hdr">
-        <div><h1>${esc(s.shop_name || t('shop'))}</h1>${tagline ? `<p>${esc(tagline)}</p>` : ''}</div>
-        <div class="hdr-actions">
-          <button class="ibtn" data-act="search" aria-label="${t('search')}">${icon.search}</button>
-          <button class="ibtn" data-act="orders" aria-label="${t('myOrders')}">${icon.receipt}</button>
-          ${S.admin ? `<button class="ibtn" data-act="admin" aria-label="${t('admin')}">${icon.settings}</button>` : ''}
-          <button class="lang" data-act="lang" aria-label="Language">${t('otherLang')}</button>
-        </div>
-      </header>
-      ${S.searchOpen ? `<div class="search">${icon.search}<input id="q" type="search" enterkeyhint="search" placeholder="${t('searchPh')}" value="${esc(S.q)}" autocomplete="off"><button class="ibtn sm" data-act="search-close" aria-label="${t('closeSearch')}">${icon.x}</button></div>` : ''}
+    return `${heroHTML()}
+      <div class="search">${icon.search}<input id="q" type="search" enterkeyhint="search" placeholder="${t('searchPh')}" value="${esc(S.q)}" autocomplete="off" aria-label="${t('search')}"><button class="ibtn sm" data-act="search-clear" aria-label="${t('closeSearch')}">${icon.x}</button></div>
       <nav class="chips">${chip(null, t('all'))}${hasSale ? chip('sale', t('sale')) : ''}${cats.map((c) => chip(c.id, L(c, 'name'))).join('')}</nav>
       <div id="grid">${gridHTML()}</div>`;
-  },
-  after() {
-    if (S.focusSearch) { S.focusSearch = false; document.getElementById('q')?.focus(); }
-  },
-  main() {
-    const n = cartCount();
-    return n ? { text: `${t('cart')} · ${n} · ${money(subtotal())}`, onClick: () => go('cart') } : null;
   },
 };
 
@@ -197,166 +274,230 @@ A.cat = (d) => {
   TG.haptic.sel();
   render();
 };
-A.search = () => { S.searchOpen = true; S.focusSearch = true; render(); };
-A['search-close'] = () => { S.searchOpen = false; S.q = ''; render(); };
-A.lang = () => { setLang(lang() === 'uz' ? 'ru' : 'uz'); render(); };
+A.hero = (d) => {
+  S.cat = Number(d.id);
+  TG.haptic.sel();
+  render();
+  root.querySelector('.search')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+};
+A['search-clear'] = () => { S.q = ''; render(); };
+A.lang = (d) => {
+  if (d.v === lang()) return;
+  setLang(d.v);
+  TG.haptic.sel();
+  render();
+  if (S.sheet) renderSheet();
+};
 A.back = () => back();
+A.tab = (d) => { TG.haptic.sel(); openTab(d.v); };
+A.home = () => openTab('home');
 
-// ---------- product ----------
-function galleryIndex() {
-  const g = root.querySelector('.gal');
-  return g ? Math.round(g.scrollLeft / Math.max(1, g.clientWidth)) : 0;
-}
+A.fav = (d, el) => {
+  const id = Number(d.id);
+  S.favs = S.favs.includes(id) ? S.favs.filter((x) => x !== id) : [id, ...S.favs];
+  saveFavs();
+  TG.haptic.tap();
+  if (cur().name === 'favs') render();
+  else el.outerHTML = heartBtn(id);
+};
+
+A.quick = (d) => {
+  const p = prod(d.id);
+  if (!p?.in_stock) return;
+  if (p.sizes?.length > 1 || p.colors?.length > 1) { openProduct(p.id); return; }
+  putInCart(p, p.sizes?.[0] ?? null, p.colors?.[0]?.hex ?? null);
+  TG.haptic.ok();
+  toast(t('added'));
+  renderTabs();
+};
+
+// ---------- favourites ----------
+V.favs = {
+  html() {
+    if (!S.catalog) return pageTitle(t('favs')) + spinner();
+    const ps = S.favs.map(prod).filter(Boolean);
+    if (!ps.length) {
+      return pageTitle(t('favs')) + emptyBlock(icon.heart, t('favEmpty'), t('favEmptyHint'), `<button class="secondary" data-act="home">${t('catalog')}</button>`);
+    }
+    return pageTitle(t('favs')) + `<div class="grid">${ps.map(card).join('')}</div>`;
+  },
+};
+
+// ---------- product sheet ----------
 // Photo i belongs to colour i when there is exactly one photo per colour.
 const photoPerColor = (p) => p.colors?.length > 1 && p.photos?.length === p.colors.length;
 const photoFor = (p, hex) => {
   const i = photoPerColor(p) ? p.colors.findIndex((c) => c.hex === hex) : 0;
   return p?.photos?.[Math.max(0, i)] || '';
 };
+function galleryIndex() {
+  const g = sheetEl.querySelector('.gal');
+  return g ? Math.round(g.scrollLeft / Math.max(1, g.clientWidth)) : 0;
+}
 
-V.product = {
-  title: (r) => L(prod(r.id), 'name'),
-  html(r) {
-    const p = prod(r.id);
-    if (!p) return emptyBlock(icon.search, t('notFound'));
-    const sel = S.sel;
-    const photos = p.photos?.length ? p.photos : [null];
-    const off = p.old_price > p.price ? Math.round((1 - p.price / p.old_price) * 100) : 0;
-    const col = colorOf(p, sel.color);
-    const s = settings();
-    const facts = [];
-    if (s.delivery_price || s.free_from) {
-      facts.push(`<div class="fact">${icon.truck}<div><b>${t('deliveryFact', s.delivery_price ? money(s.delivery_price) : t('free'))}</b>${s.free_from ? `<span class="muted">${t('freeFromFact', money(s.free_from))}</span>` : ''}</div></div>`);
-    }
-    if (s.pickup_address) facts.push(`<div class="fact">${icon.store}<div><b>${t('pickupFact')}</b><span class="muted">${esc(s.pickup_address)}</span></div></div>`);
-    return `
-      <div class="gal-wrap">
-        <div class="gal">${photos.map((u) => (u ? `<img src="${esc(u)}" alt="">` : `<div class="noimg-big">${icon.image}</div>`)).join('')}</div>
-        ${photos.length > 1 ? `<div class="dots">${photos.map((_, i) => `<i class="${i === (sel.photo || 0) ? 'on' : ''}"></i>`).join('')}</div>` : ''}
-      </div>
-      <div class="pinfo">
-        <h1>${esc(L(p, 'name'))}</h1>
-        <div class="p-price">${money(p.price)}${off ? `<s>${fmt(p.old_price)}</s><span class="off">−${off}%</span>` : ''}</div>
-        ${p.in_stock ? '' : `<span class="p-out">${t('out')}</span>`}
-        ${p.colors?.length ? `
-          <div class="opt-label">${t('color')}: <b>${esc(L(col, 'name'))}</b></div>
-          <div class="swatches">${p.colors.map((c) => `<button class="swatch${c.hex === sel.color ? ' on' : ''}" style="background:${esc(c.hex)}" data-act="color" data-hex="${esc(c.hex)}" aria-label="${esc(L(c, 'name'))}"></button>`).join('')}</div>` : ''}
-        ${p.sizes?.length ? `
-          <div class="opt-label">${t('size')}${sel.size ? `: <b>${esc(sel.size)}</b>` : ''}</div>
-          <div class="sizes">${p.sizes.map((z) => `<button class="size${z === sel.size ? ' on' : ''}" data-act="size" data-v="${esc(z)}">${esc(z)}</button>`).join('')}</div>` : ''}
-        ${L(p, 'desc') ? `<p class="p-desc">${esc(L(p, 'desc'))}</p>` : ''}
-        ${facts.length ? `<div class="p-facts">${facts.join('')}</div>` : ''}
-      </div>`;
-  },
-  after() {
-    const g = root.querySelector('.gal');
-    if (!g) return;
-    if (S.sel.photo) g.scrollLeft = S.sel.photo * g.clientWidth;
-    const dots = root.querySelectorAll('.dots i');
-    g.addEventListener('scroll', () => {
-      const i = galleryIndex();
-      dots.forEach((d, k) => d.classList.toggle('on', k === i));
-    }, { passive: true });
-  },
-  main(r) {
-    const p = prod(r.id);
-    if (!p) return null;
-    if (!p.in_stock) return { text: t('out'), disabled: true };
-    if (S.sel.added) return { text: `${t('goCart')} · ${cartCount()}`, onClick: () => go('cart') };
-    return { text: `${t('toCart')} · ${money(p.price)}`, onClick: () => addToCart(p) };
-  },
-};
+function sheetHTML(p, descOpen) {
+  const sel = S.sel;
+  const photos = p.photos?.length ? p.photos : [null];
+  const off = discount(p);
+  const col = colorOf(p, sel.color);
+  const s = settings();
+  const needSize = p.sizes?.length && !sel.size;
+  let btn;
+  if (!p.in_stock) btn = `<button class="primary" disabled>${t('out')}</button>`;
+  else if (sel.added) btn = `<button class="primary" data-act="sheet-cart">${t('goCart')} · ${cartCount()}</button>`;
+  else if (needSize) btn = `<button class="primary dim" data-act="sheet-add">${t('chooseSize')}</button>`;
+  else btn = `<button class="primary" data-act="sheet-add">${t('toCart')} · ${sel.size ? esc(sel.size) : money(p.price)}</button>`;
+  const facts = [];
+  if (s.delivery_price) facts.push(t('deliveryFact', money(s.delivery_price)) + (s.free_from ? `. ${t('freeFromFact', money(s.free_from))}` : ''));
+  if (s.pickup_address) facts.push(`${t('pickupFact')}: ${esc(s.pickup_address)}`);
+  return `
+    <div class="gal-wrap">
+      <div class="gal">${photos.map((u) => (u ? `<img src="${esc(u)}" alt="">` : `<div class="noimg-big">${icon.image}</div>`)).join('')}</div>
+      ${photos.length > 1 ? `<div class="dots">${photos.map((_, i) => `<i class="${i === (sel.photo || 0) ? 'on' : ''}"></i>`).join('')}</div>` : ''}
+      ${off ? `<span class="badge sale">−${off}%</span>` : p.is_new ? `<span class="badge">${t('isNew')}</span>` : ''}
+      <button class="round close" data-act="sheet-close" aria-label="${t('close')}">${icon.x}</button>
+    </div>
+    <div class="ph-head">
+      <h2>${esc(L(p, 'name'))}</h2>
+      <div class="unit">${money(p.price)}${off ? `<s>${fmt(p.old_price)}</s>` : ''}</div>
+    </div>
+    ${p.in_stock ? '' : `<span class="p-out">${t('out')}</span>`}
+    ${p.colors?.length ? `
+      <div class="legend">${t('color')} · <span>${esc(L(col, 'name'))}</span></div>
+      <div class="swatches">${p.colors.map((c) => {
+        const on = c.hex === sel.color;
+        return `<button class="swatch" style="--tone:${esc(c.hex)}" data-act="color" data-hex="${esc(c.hex)}" aria-pressed="${on}" aria-label="${esc(L(c, 'name'))}"><span>${on ? icon.check : ''}</span></button>`;
+      }).join('')}</div>` : ''}
+    ${p.sizes?.length ? `
+      <div class="legend">${t('size')}</div>
+      <div class="sizes">${p.sizes.map((z) => `<button class="size${z === sel.size ? ' on' : ''}" data-act="size" data-v="${esc(z)}" aria-pressed="${z === sel.size}">${esc(z)}</button>`).join('')}</div>` : ''}
+    ${btn}
+    ${facts.length ? `<div class="facts">${facts.join('<br>')}</div>` : ''}
+    ${L(p, 'desc') ? `<details class="desc"${descOpen ? ' open' : ''}><summary>${t('descr')}</summary><p>${esc(L(p, 'desc'))}</p></details>` : ''}`;
+}
+
+function renderSheet() {
+  const p = prod(S.sheet?.id);
+  if (!p) { closeSheet(); return; }
+  const old = sheetEl.querySelector('.sheet');
+  const top = old?.scrollTop || 0;
+  const descOpen = old?.querySelector('.desc')?.open;
+  sheetEl.innerHTML = `<div class="backdrop" data-act="sheet-close"></div>
+    <div class="sheet${S.sheet.fresh ? ' enter' : ''}" role="dialog" aria-modal="true" aria-label="${esc(L(p, 'name'))}">${sheetHTML(p, descOpen)}</div>`;
+  S.sheet.fresh = false;
+  sheetEl.hidden = false;
+  document.body.classList.add('sheet-open');
+  sheetEl.querySelector('.sheet').scrollTop = top;
+  const g = sheetEl.querySelector('.gal');
+  if (S.sel.photo) g.scrollLeft = S.sel.photo * g.clientWidth;
+  const dots = sheetEl.querySelectorAll('.dots i');
+  g.addEventListener('scroll', () => {
+    const i = galleryIndex();
+    dots.forEach((dot, k) => dot.classList.toggle('on', k === i));
+  }, { passive: true });
+}
 
 function openProduct(id) {
   const p = prod(id);
+  if (!p) return;
   S.sel = {
-    color: p?.colors?.[0]?.hex ?? null,
-    size: p?.sizes?.length === 1 ? p.sizes[0] : null,
+    color: p.colors?.[0]?.hex ?? null,
+    size: p.sizes?.length === 1 ? p.sizes[0] : null,
     added: false,
     photo: 0,
   };
-  go('product', { id: Number(id) });
+  S.sheet = { id: p.id, fresh: true };
+  renderSheet();
+  syncChrome();
 }
+function closeSheet(quiet) {
+  if (!S.sheet) return;
+  S.sheet = null;
+  sheetEl.hidden = true;
+  sheetEl.innerHTML = '';
+  document.body.classList.remove('sheet-open');
+  if (quiet) return;
+  if (cur().name === 'cart') render(); else renderTabs();
+  syncChrome();
+}
+
 A.open = (d) => { TG.haptic.tap(); openProduct(d.id); };
+A['sheet-close'] = () => closeSheet();
+A['sheet-cart'] = () => openTab('cart');
+A['sheet-add'] = () => addToCart(prod(S.sheet?.id));
 A.color = (d) => {
-  const p = prod(cur().id);
+  const p = prod(S.sheet.id);
   S.sel.color = d.hex;
   S.sel.added = false;
   S.sel.photo = photoPerColor(p) ? p.colors.findIndex((c) => c.hex === d.hex) : galleryIndex();
   TG.haptic.sel();
-  render();
+  renderSheet();
 };
 A.size = (d) => {
   S.sel.size = d.v;
   S.sel.added = false;
   S.sel.photo = galleryIndex();
   TG.haptic.sel();
-  render();
+  renderSheet();
 };
 
 function addToCart(p) {
+  if (!p?.in_stock) return;
   if (p.sizes?.length && !S.sel.size) {
     TG.haptic.err();
     toast(t('chooseSize'));
-    const el = root.querySelector('.sizes');
+    const el = sheetEl.querySelector('.sizes');
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       el.classList.remove('shake'); void el.offsetWidth; el.classList.add('shake');
     }
     return;
   }
-  const key = [p.id, S.sel.size || '', S.sel.color || ''].join('|');
-  const ex = S.cart.find((i) => i.key === key);
-  if (ex) ex.qty = Math.min(99, ex.qty + 1);
-  else S.cart.push({ key, id: p.id, size: S.sel.size, color: S.sel.color, qty: 1 });
-  saveCart();
+  putInCart(p, S.sel.size, S.sel.color);
   TG.haptic.ok();
   S.sel.added = true;
+  S.sel.photo = galleryIndex();
   toast(t('added'));
-  updateMain();
+  renderSheet();
+  renderTabs();
 }
 
 // ---------- cart ----------
 V.cart = {
-  title: () => t('cart'),
   html() {
+    if (!S.catalog) return pageTitle(t('cart')) + spinner();
     const lines = cartLines();
     if (!lines.length) {
-      return emptyBlock(icon.bag, t('cartEmpty'), t('cartEmptyHint'), `<button class="btn" data-act="home">${t('toCatalog')}</button>`);
+      return pageTitle(t('cart')) + emptyBlock(icon.bag, t('cartEmpty'), t('cartEmptyHint'), `<button class="secondary" data-act="home">${t('catalog')}</button>`);
     }
     const s = settings();
     const sub = subtotal();
     const ff = Number(s.free_from) || 0;
     const rows = lines.map((l) => {
       const c = colorOf(l.p, l.color);
-      const meta = [l.size, c && L(c, 'name')].filter(Boolean).join(' · ');
+      const meta = [c && L(c, 'name'), l.size].filter(Boolean).join(' · ');
       const ph = l.p ? photoFor(l.p, l.color) : '';
-      const img = ph ? `<img src="${esc(ph)}" alt="">` : '';
       return `<div class="cl">
-        <button class="cl-img" data-act="open" data-id="${l.id}">${img}</button>
-        <div class="cl-body">
+        <button class="thumb" data-act="open" data-id="${l.id}" aria-label="${esc(l.p ? L(l.p, 'name') : '')}">${ph ? `<img src="${esc(ph)}" alt="">` : ''}</button>
+        <div class="grow">
           <div class="cl-name">${esc(l.p ? L(l.p, 'name') : '—')}</div>
           ${meta ? `<div class="cl-meta">${esc(meta)}</div>` : ''}
           ${l.ok
-            ? `<div class="cl-bottom"><div class="stepper"><button data-act="qty" data-key="${esc(l.key)}" data-d="-1" aria-label="${t('less')}">−</button><span>${l.qty}</span><button data-act="qty" data-key="${esc(l.key)}" data-d="1" aria-label="${t('more')}">+</button></div><b>${money(l.sum)}</b></div>`
-            : `<div class="cl-na">${t('unavailable')}</div>`}
+            ? `<div class="cl-sum">${money(l.sum)}</div>`
+            : `<div class="cl-na">${t('unavailable')}</div><button class="link-btn" data-act="rm" data-key="${esc(l.key)}">${t('remove')}</button>`}
         </div>
-        <button class="ibtn sm cl-del" data-act="rm" data-key="${esc(l.key)}" aria-label="${t('remove')}">${icon.trash}</button>
+        ${l.ok ? `<div class="qty"><button data-act="qty" data-key="${esc(l.key)}" data-d="-1" aria-label="${l.qty > 1 ? t('less') : t('remove')}">−</button><span>${l.qty}</span><button data-act="qty" data-key="${esc(l.key)}" data-d="1" aria-label="${t('more')}">+</button></div>` : ''}
       </div>`;
     }).join('');
     const free = ff && s.delivery_price
-      ? `<div class="freebar">${sub >= ff ? t('freeReached') : t('leftForFree', money(ff - sub))}<div class="bar"><i style="width:${Math.min(100, Math.round((sub / ff) * 100))}%"></i></div></div>`
-      : '';
-    return `<h1 class="page-title">${t('cart')}</h1>${rows}
-      <div class="summary"><div class="sum-row total" style="border:0;margin:0;padding:0"><span>${t('goods')} · ${cartCount()}</span><span>${money(sub)}</span></div>${free}</div>`;
-  },
-  main() {
-    const n = cartCount();
-    return n ? { text: `${t('checkout')} · ${money(subtotal())}`, onClick: startCheckout } : null;
+      ? `<div class="freebar"><p>${sub >= ff ? t('freeReached') : t('leftForFree', money(ff - sub))}</p><div class="bar"><i style="width:${Math.min(100, Math.round((sub / ff) * 100))}%"></i></div></div>`
+      : `<p>${s.delivery_price ? t('cartHint') : t('freeReached')}</p>`;
+    return `${pageTitle(t('cart'))}${rows}
+      <div class="cart-total"><div class="jami">${t('total')} · ${money(sub)}</div>${free}</div>
+      <div class="cart-actions"><button class="primary" data-act="checkout"${cartCount() ? '' : ' disabled'}>${t('checkout')}</button></div>`;
   },
 };
 
-A.home = () => reset();
 A.qty = (d) => {
   const it = S.cart.find((i) => i.key === d.key);
   if (!it) return;
@@ -372,6 +513,7 @@ A.rm = (d) => {
   TG.haptic.tap();
   render();
 };
+A.checkout = () => { if (cartCount()) startCheckout(); };
 
 // ---------- checkout ----------
 function startCheckout() {
@@ -395,7 +537,6 @@ const opt = (key, val, on, title, sub, ic = '') =>
     <span class="o-check">${on ? icon.check : ''}</span></button>`;
 
 V.checkout = {
-  grouped: true,
   title: () => t('checkout'),
   html() {
     const f = S.form;
@@ -489,7 +630,8 @@ async function submitOrder() {
     TG.haptic.err();
     if (e.message === 'unavailable') {
       S.catalog = await api.loadCatalog().catch(() => S.catalog);
-      reset('cart');
+      S.stack = [{ name: 'cart' }];
+      render(0);
     }
     TG.alertBox(errText(e));
   }
@@ -510,13 +652,14 @@ V.done = {
     return `<div class="done"><div class="done-ic">${icon.check}</div>
       <h2>${t('thanks')}</h2>
       <p class="muted">${t('orderNo', o.id)} · ${money(o.total)}</p>
-      <p class="muted">${t('thanksHint')}</p>${card}</div>`;
+      <p class="muted">${t('thanksHint')}</p>${card}
+      <button class="secondary" data-act="tab" data-v="profile">${t('myOrders')}</button></div>`;
   },
-  main: () => ({ text: t('backShop'), onClick: () => reset() }),
+  main: () => ({ text: t('backShop'), onClick: () => openTab('home') }),
 };
 A.copy = async (d) => { if (await TG.copyText(d.v)) { TG.haptic.ok(); toast(t('copied')); } };
 
-// ---------- my orders ----------
+// ---------- profile & my orders ----------
 const itemsLine = (o) => o.items.map((i) => `${L(i, 'name')}${i.size ? ` (${i.size})` : ''} × ${i.qty}`).join(', ');
 const dateStr = (iso) => {
   const d = new Date(iso);
@@ -525,36 +668,56 @@ const dateStr = (iso) => {
   return `${two(d.getDate())}.${two(d.getMonth() + 1)} ${two(d.getHours())}:${two(d.getMinutes())}`;
 };
 
-V.orders = {
-  title: () => t('myOrders'),
+function ordersHTML() {
+  if (S.myOrders === null) return spinner();
+  if (S.myOrders.error) return emptyBlock(icon.receipt, t('err'), S.myOrders.error, `<button class="btn" data-act="orders-reload">${t('retry')}</button>`);
+  if (!S.myOrders.length) return emptyBlock(icon.receipt, t('noOrders'), t('noOrdersHint'));
+  return S.myOrders.map((o) => `
+    <div class="ocard">
+      <div class="ocard-top"><b>${t('orderNo', o.id)}</b><span class="pill st-${o.status}">${t(`st_${o.status}`)}</span></div>
+      <div class="ocard-items">${esc(dateStr(o.created_at))} · ${esc(itemsLine(o))}</div>
+      <div class="ocard-total">${money(o.total)}</div>
+    </div>`).join('');
+}
+
+V.profile = {
   html() {
-    const head = `<h1 class="page-title">${t('myOrders')}</h1>`;
-    if (S.myOrders === null) return head + spinner();
-    if (S.myOrders.error) return head + emptyBlock(icon.receipt, t('err'), S.myOrders.error, `<button class="btn" data-act="orders-reload">${t('retry')}</button>`);
-    if (!S.myOrders.length) return head + emptyBlock(icon.receipt, t('noOrders'), t('noOrdersHint'));
-    return head + '<div style="height:8px"></div>' + S.myOrders.map((o) => `
-      <div class="ocard">
-        <div class="ocard-top"><b>${t('orderNo', o.id)}</b><span class="pill st-${o.status}">${t(`st_${o.status}`)}</span></div>
-        <div class="ocard-items">${esc(dateStr(o.created_at))} · ${esc(itemsLine(o))}</div>
-        <div class="ocard-total">${money(o.total)}</div>
-      </div>`).join('');
+    const u = TG.user();
+    const s = settings();
+    const contact = String(s.contact || '').trim().replace(/^@/, '').replace(/^https?:\/\/t\.me\//, '');
+    const name = u ? [u.first_name, u.last_name].filter(Boolean).join(' ') : '';
+    let h = pageTitle(t('profile'));
+    if (u) {
+      h += `<div class="me"><div class="ava">${u.photo_url ? `<img src="${esc(u.photo_url)}" alt="">` : esc(initials(name) || '?')}</div>
+        <div class="grow"><b>${esc(name)}</b><small>${u.username ? `@${esc(u.username)} · ` : ''}ID ${esc(u.id)}</small></div></div>`;
+    } else if (!api.isDemo) {
+      h += `<p class="pf-note">${t('openInTg')}</p>`;
+    }
+    const btns = [];
+    if (S.admin) btns.push(`<button class="primary" data-act="admin">${icon.settings}${t('shopAdmin')}</button>`);
+    if (contact) btns.push(`<button class="secondary" data-act="contact" data-v="${esc(contact)}">${icon.chat}${t('askQ')}</button>`);
+    if (btns.length) h += `<div class="pf-actions">${btns.join('')}</div>`;
+    if (!u && !api.isDemo) return h;
+    return `${h}<h2 class="sub-title">${t('myOrders')}</h2>${ordersHTML()}`;
   },
 };
 async function loadMyOrders() {
+  if (!TG.user() && !api.isDemo) return;
   S.myOrders = null;
   try { S.myOrders = (await api.call('my_orders')).orders || []; } catch (e) { S.myOrders = { error: errText(e) }; }
-  if (cur().name === 'orders') render();
+  if (cur().name === 'profile') render();
 }
-A.orders = () => { go('orders'); loadMyOrders(); };
-A['orders-reload'] = () => { render(); loadMyOrders(); };
+A['orders-reload'] = () => { S.myOrders = null; render(); loadMyOrders(); };
+A.contact = (d) => TG.openLink(`https://t.me/${d.v}`);
 
 // ---------- events ----------
-root.addEventListener('click', (e) => {
+document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
-  if (!el || !root.contains(el)) return;
+  if (!el) return;
   const fn = A[el.dataset.act];
   if (fn) { e.preventDefault(); fn(el.dataset, el); }
 });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.sheet) closeSheet(); });
 
 function setPath(obj, path, val) {
   const keys = path.split('.');
@@ -595,15 +758,17 @@ async function boot() {
     render();
     return;
   }
-  // Drop cart lines whose product no longer exists.
+  // Drop cart lines and favourites whose product no longer exists.
   S.cart = S.cart.filter((i) => prod(i.id));
+  S.favs = S.favs.filter((id) => prod(id));
   saveCart();
+  saveFavs();
   render();
   const sp = TG.startParam();
   if (/^p_\d+$/.test(sp) && prod(sp.slice(2)) && S.stack.length === 1) openProduct(sp.slice(2));
   api.call('me').then((r) => {
     S.admin = !!r.admin;
-    if (cur().name === 'home') render();
+    if (cur().name === 'profile') render();
   }).catch(() => { /* outside Telegram or not an admin */ });
 }
 

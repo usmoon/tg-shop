@@ -19,15 +19,20 @@ export function init() {
   tg.ready();
   tg.expand();
   try { if (ver('7.7')) tg.disableVerticalSwipes(); } catch { /* old client */ }
+  setColors();
 }
 
-export function setColors(grouped) {
+// The shop has its own dark look, whatever the Telegram theme is.
+const BG = '#121212';
+const BAR = '#171717';
+const GOLD = '#e2bf9d';
+const GOLD_INK = '#171411';
+function setColors() {
   if (!ver('6.1')) return;
-  const key = grouped ? 'secondary_bg_color' : 'bg_color';
   try {
-    tg.setHeaderColor(key);
-    tg.setBackgroundColor(key);
-    if (ver('7.10')) tg.setBottomBarColor(key);
+    tg.setHeaderColor(ver('6.9') ? BG : 'bg_color');
+    tg.setBackgroundColor(BG);
+    if (ver('7.10')) tg.setBottomBarColor(BAR);
   } catch { /* ignore */ }
 }
 
@@ -43,13 +48,12 @@ export function setMain(spec) {
     if (!spec) { MB.hideProgress?.(); MB.hide(); return; }
     mainCb = () => { if (!lastSpec?.disabled && !lastSpec?.progress) lastSpec?.onClick?.(); };
     MB.onClick(mainCb);
-    const p = tg.themeParams || {};
     MB.setParams({
       text: String(spec.text).slice(0, 64),
       is_visible: true,
       is_active: !spec.disabled,
-      color: spec.disabled ? p.secondary_bg_color || '#e5e5e5' : p.button_color || '#2481cc',
-      text_color: spec.disabled ? p.hint_color || '#999999' : p.button_text_color || '#ffffff',
+      color: spec.disabled ? '#2c2621' : GOLD,
+      text_color: spec.disabled ? '#8a837c' : GOLD_INK,
     });
     if (spec.progress) MB.showProgress(false); else MB.hideProgress();
     return;
