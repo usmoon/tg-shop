@@ -128,6 +128,28 @@ export function ensureWriteAccess() {
   });
 }
 
+// The buyer's location for the courier: Telegram's LocationManager (Bot API 8.0) or the browser's.
+// Resolves {lat, lon} or null (no permission, no signal, 20 s timeout).
+export function getLocation() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (p) => {
+      if (settled) return;
+      settled = true;
+      resolve(p && Number.isFinite(p.latitude) && Number.isFinite(p.longitude) ? { lat: p.latitude, lon: p.longitude } : null);
+    };
+    setTimeout(() => done(null), 20000);
+    const browser = () => (navigator.geolocation
+      ? navigator.geolocation.getCurrentPosition((p) => done(p.coords), () => done(null), { timeout: 15000, enableHighAccuracy: true })
+      : done(null));
+    const LM = ver('8.0') && tg.LocationManager;
+    if (!LM) return browser();
+    try {
+      LM.init(() => (LM.isLocationAvailable ? LM.getLocation((d) => (d ? done(d) : browser())) : browser()));
+    } catch { browser(); }
+  });
+}
+
 export function openLink(url) {
   if (inTg && /^https:\/\/t\.me\//.test(url) && ver('6.1')) { tg.openTelegramLink(url); return; }
   if (inTg && /^https?:/.test(url)) { tg.openLink(url); return; }

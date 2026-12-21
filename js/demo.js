@@ -1,5 +1,5 @@
 // Demo mode: drawn sample goods + a backend that lives in localStorage.
-import { cleanProduct, cleanCategory, cleanSettings, buildOrder, STATUSES } from './shared.js';
+import { cleanProduct, cleanCategory, cleanSettings, buildOrder, STATUSES, cleanCourier, variantKeys } from './shared.js';
 
 // ---------- flat "product photo" illustrations ----------
 function mix(a, b, k) {
@@ -159,11 +159,18 @@ function defaults() {
     ['Futbolkalar', 'Футболки'], ['Xudi va kurtkalar', 'Худи и куртки'], ['Shimlar', 'Брюки и джинсы'],
     ['Ko‘ylaklar', 'Рубашки'], ['Ayollar uchun', 'Для женщин'], ['Poyabzal', 'Обувь'], ['Aksessuarlar', 'Аксессуары'],
   ].map(([name_uz, name_ru], i) => ({ id: i + 1, name_uz, name_ru, sort: i, visible: true }));
-  const products = SAMPLE.map(([cat, type, name_uz, name_ru, price, old_price, colors, sizes, is_new, desc_uz, desc_ru], i) => ({
-    id: SAMPLE.length - i, category_id: cat, name_uz, name_ru, desc_uz, desc_ru, price, old_price,
-    colors, sizes, is_new, in_stock: type !== 'polo', visible: true, sort: 0,
-    photos: colors.map((col) => garment(type, col.hex, BG[i % BG.length])),
-  }));
+  const products = SAMPLE.map(([cat, type, name_uz, name_ru, price, old_price, colors, sizes, is_new, desc_uz, desc_ru], i) => {
+    const photos = colors.map((col) => garment(type, col.hex, BG[i % BG.length]));
+    const p = {
+      id: SAMPLE.length - i, category_id: cat, name_uz, name_ru, desc_uz, desc_ru, price, old_price,
+      colors: colors.map((col, k) => ({ ...col, photos: [photos[k]] })), sizes, is_new,
+      in_stock: type !== 'polo', visible: true, sort: 0, photos,
+      track_stock: type !== 'polo' && type !== 'cap', stock: {}, version: 1,
+    };
+    // Varied sample stock: some variants sold out, some with 1–2 left.
+    if (p.track_stock) variantKeys(p).forEach((k, n) => { p.stock[k] = [6, 0, 2, 9, 1, 4, 12, 3][(n + i) % 8]; });
+    return p;
+  });
   const settings = {
     shop_name: 'LIBOS',
     tagline_uz: 'Kiyim va poyabzal · Toshkent bo‘ylab yetkazib berish',
@@ -172,12 +179,13 @@ function defaults() {
     pickup_address: 'Toshkent, Chilonzor tumani',
     card_number: '8600 0000 0000 0000', card_owner: 'DEMO',
     channel: '', contact: '', orders_chat: '', post_lang: 'uz', admin_lang: 'uz',
+    pay_click: true, pay_payme: true, seller_info: '',
   };
-  return { categories, products, settings, orders: [], seq: { product: 100, category: 100, order: 1000 } };
+  return { categories, products, settings, orders: [], staff: [], seq: { product: 100, category: 100, order: 1000 } };
 }
 
 // ---------- localStorage "database" ----------
-const KEY = 'shop_demo_db_v1';
+const KEY = 'shop_demo_db_v2';
 let db;
 function load() {
   if (db) return db;
@@ -201,41 +209,171 @@ export async function demoCatalog() {
   });
 }
 
+// The demo backend copies the database functions in supabase/schema.sql (shop_place_order, shop_set_status…).
+const fail = (code) => { throw new Error(code); };
+const orderBy = (d, id) => d.orders.find((x) => x.id === Number(id)) || fail('not_found');
+
+function placeOrder(d, o, me) {
+  const dup = o.nonce && d.orders.find((x) => x.tg_user_id === me.id && x.nonce === o.nonce);
+  if (dup) return { order: dup, stock: [], duplicate: true };
+  if (d.orders.filter((x) => x.tg_user_id === me.id && x.status === 'new').length >= 3) fail('too_many_open');
+  const moves = [];
+  for (const it of o.items) {
+    const p = d.products.find((x) => x.id === it.id);
+    if (!p || !p.visible || p.price !== it.price || !!p.track_stock !== it.tracked) fail('stale');
+    if (it.tracked) {
+      const before = Number(p.stock?.[it.key]) || 0;
+      if (!(it.key in p.stock) || before < it.qty) fail('unavailable');
+      moves.push({ p, key: it.key, before, after: before - it.qty });
+    } else if (!p.in_stock) fail('unavailable');
+  }
+  moves.forEach((m) => { m.p.stock[m.key] = m.after; m.p.version = (m.p.version || 0) + 1; });
+  const order = {
+    id: ++d.seq.order, created_at: new Date().toISOString(), tg_user_id: me.id, tg_username: 'demo', ...o,
+    paid: false, paid_at: null, courier: null, admin_notice: 'sent', status_notice: 'sent', payment_notice: null, stock_returned: false,
+  };
+  d.orders.unshift(order);
+  return { order, stock: moves.map((m) => ({ id: m.p.id, key: m.key, before: m.before, after: m.after })), duplicate: false };
+}
+
+function setStatus(d, b) {
+  if (!STATUSES.includes(b.status)) fail('bad_status');
+  const o = orderBy(d, b.id);
+  if (b.from && o.status !== b.from) fail('stale');
+  if (o.status === 'canceled') return b.status === 'canceled' ? { order: o, changed: false } : fail('closed');
+  const courier = b.status === 'shipping' && b.courier ? cleanCourier(b.courier) || fail('courier') : null;
+  if (o.status === b.status && (b.status !== 'shipping' || !courier)) return { order: o, changed: false };
+  o.courier = b.status === 'shipping' ? courier || (o.status === 'shipping' ? o.courier : null) : null;
+  o.status = b.status;
+  o.status_notice = 'sent';
+  if (o.status === 'canceled' && !o.stock_returned) {
+    for (const it of o.items) {
+      const p = d.products.find((x) => x.id === it.id);
+      if (it.tracked && p?.track_stock && it.key in p.stock) p.stock[it.key] += it.qty;
+    }
+    o.stock_returned = true;
+  }
+  return { order: o, changed: true };
+}
+
+function report(d, period) {
+  const day = 86400000;
+  const midnight = Date.parse(`${new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10)}T00:00:00+05:00`);
+  const since = period === 'today' ? midnight : period === '7d' ? midnight - 6 * day : period === '30d' ? midnight - 29 * day : 0;
+  const os = d.orders.filter((o) => Date.parse(o.created_at) >= since);
+  const live = os.filter((o) => o.status !== 'canceled');
+  const sum = (xs) => xs.reduce((a, o) => a + o.total, 0);
+  const top = {};
+  for (const o of live) for (const i of o.items) {
+    const x = (top[i.id] ||= { id: i.id, name_uz: i.name_uz, name_ru: i.name_ru, qty: 0, amount: 0 });
+    x.qty += i.qty;
+    x.amount += i.qty * i.price;
+  }
+  const by = {};
+  os.forEach((o) => { by[o.status] = (by[o.status] || 0) + 1; });
+  return {
+    orders: os.length, canceled: os.length - live.length, revenue: sum(live), paid: sum(live.filter((o) => o.paid)),
+    delivered: sum(live.filter((o) => o.status === 'done')), items: Object.values(top).reduce((a, x) => a + x.qty, 0),
+    by_status: by, top: Object.values(top).sort((a, b) => b.qty - a.qty || b.amount - a.amount).slice(0, 5),
+  };
+}
+
 export async function demoCall(action, b) {
   const d = load();
   await wait(300);
   const me = { id: 1, first_name: 'Demo' };
   switch (action) {
     case 'me':
-      return { admin: true };
+      return { admin: true, role: 'owner' };
     case 'order': {
-      const o = buildOrder(d.products, d.settings, b);
-      const order = { id: ++d.seq.order, created_at: new Date().toISOString(), tg_user_id: me.id, tg_username: 'demo', ...o };
-      d.orders.unshift(order);
+      const r = placeOrder(d, buildOrder(d.products, d.settings, b), me);
       persist();
-      return { id: order.id, total: order.total };
+      return { id: r.order.id, total: r.order.total };
     }
     case 'my_orders':
       return { orders: clone(d.orders.filter((o) => o.tg_user_id === me.id)) };
     case 'admin.data':
-      return clone({ categories: [...d.categories].sort((a, b) => a.sort - b.sort), products: d.products, settings: d.settings });
-    case 'admin.orders':
-      return { orders: clone(d.orders) };
+      return clone({
+        categories: [...d.categories].sort((a, b) => a.sort - b.sort), products: d.products, settings: d.settings,
+        staff: d.staff || [], role: 'owner', owners: [me.id],
+      });
+    case 'admin.orders': {
+      const f = b.filter || 'all';
+      const q = String(b.q || '').trim().toLowerCase().replace(/^@/, '');
+      const digits = q.replace(/\D/g, '');
+      let os = d.orders.filter((o) => (f === 'new' ? o.status === 'new'
+        : f === 'active' ? ['accepted', 'shipping'].includes(o.status)
+        : f === 'done' || f === 'canceled' ? o.status === f
+        : f === 'unpaid' ? !o.paid && o.status !== 'canceled' : true));
+      if (b.before) os = os.filter((o) => o.id < Number(b.before));
+      if (q) {
+        os = os.filter((o) => o.customer_name.toLowerCase().includes(q) || (o.tg_username || '').toLowerCase().includes(q)
+          || (digits.length >= 3 && o.phone.includes(digits)) || String(o.id) === digits);
+      }
+      return { orders: clone(os.slice(0, 50)), more: os.length > 50, new_count: d.orders.filter((o) => o.status === 'new').length };
+    }
+    case 'admin.order':
+      return { order: clone(orderBy(d, b.id)) };
     case 'admin.set_status': {
-      const o = d.orders.find((x) => x.id === Number(b.id));
-      if (!o || !STATUSES.includes(b.status)) throw new Error('not_found');
-      o.status = b.status;
+      const r = setStatus(d, b);
+      persist();
+      return clone(r);
+    }
+    case 'admin.set_paid': {
+      const o = orderBy(d, b.id);
+      const paid = b.paid === true;
+      if (o.paid === paid || (paid && o.status === 'canceled')) fail('stale');
+      Object.assign(o, { paid, paid_at: paid ? new Date().toISOString() : null, payment_notice: paid ? 'sent' : null });
       persist();
       return { order: clone(o) };
     }
+    case 'admin.retry_notice': {
+      const o = orderBy(d, b.id);
+      o[b.kind === 'admin' ? 'admin_notice' : b.kind === 'payment' ? 'payment_notice' : 'status_notice'] = 'sent';
+      persist();
+      return { notice: 'sent' };
+    }
+    case 'admin.restock': {
+      const amount = Math.floor(Number(b.amount));
+      if (!(amount >= 1 && amount <= 100000)) fail('bad_amount');
+      const p = d.products.find((x) => x.id === Number(b.id));
+      if (!p?.track_stock || !(b.key in p.stock)) fail('stale');
+      p.stock[b.key] += amount;
+      p.version = (p.version || 0) + 1;
+      persist();
+      return { qty: p.stock[b.key], before: p.stock[b.key] - amount, version: p.version };
+    }
     case 'admin.save_product': {
       const p = cleanProduct(b.product || {});
+      const base = b.base || {};
       let row = d.products.find((x) => x.id === Number(b.product?.id));
-      if (row) Object.assign(row, p);
-      else { row = { id: ++d.seq.product, sort: 0, ...p }; d.products.unshift(row); }
+      if (row) {
+        const old = row.stock || {};
+        for (const k of Object.keys(p.stock)) {
+          if (k in base && k in old) p.stock[k] = Math.max(0, old[k] + p.stock[k] - base[k]);
+        }
+        Object.assign(row, p, { version: (row.version || 0) + 1 });
+      } else {
+        row = { id: ++d.seq.product, sort: 0, version: 1, ...p };
+        d.products.unshift(row);
+      }
       persist();
       return { product: clone(row) };
     }
+    case 'admin.staff_add': {
+      const id = Number(b.tg_user_id);
+      if (!Number.isSafeInteger(id) || id <= 0) fail('bad_id');
+      if (id === me.id) fail('is_owner');
+      d.staff = [...(d.staff || []).filter((m) => m.tg_user_id !== id), { tg_user_id: id, name: String(b.name || '').slice(0, 60), created_at: new Date().toISOString() }];
+      persist();
+      return { member: clone(d.staff[d.staff.length - 1]) };
+    }
+    case 'admin.staff_remove':
+      d.staff = (d.staff || []).filter((m) => m.tg_user_id !== Number(b.tg_user_id));
+      persist();
+      return { ok: true };
+    case 'admin.report':
+      return { report: report(d, b.period) };
     case 'admin.delete_product':
       d.products = d.products.filter((x) => x.id !== Number(b.id));
       persist();

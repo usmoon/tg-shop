@@ -1,10 +1,13 @@
 // Storefront: four tabs (catalogue, favourites, cart, profile), a product sheet over them,
-// and inner screens (checkout, done, admin) that hide the tabs and use Telegram's main button.
+// and inner screens (checkout, terms, done, admin) that hide the tabs and use Telegram's main button.
 import { t, lang, setLang, L, money, fmt } from './i18n.js';
 import * as TG from './tg.js';
 import * as api from './api.js';
 import { icon } from './icons.js';
-import { deliveryCost } from './shared.js';
+import {
+  deliveryCost, variantQty, sizesFor, colorsFor, available, photosFor, SLOTS, deliveryClock, slotOpen,
+  paymentsFor, normalizePhone, LIMITS,
+} from './shared.js';
 import { installAdmin } from './admin.js';
 import { CONFIG } from './config.js';
 
@@ -14,20 +17,27 @@ const sheetEl = document.getElementById('sheet');
 const V = {}; // views
 const A = {}; // click actions (data-act)
 
+// Cart, favourites and the pending order are kept per Telegram account on this device.
+const UID = TG.user()?.id || 'guest';
+const KEY = { cart: `shop_cart_v2_${UID}`, favs: `shop_fav_v2_${UID}`, nonce: `shop_nonce_${UID}`, profile: `shop_profile_v2_${UID}` };
+
 const S = {
   catalog: null,
   loadErr: null,
   cat: null,
   q: '',
-  cart: readJSON('shop_cart_v1', []),
-  favs: readJSON('shop_fav_v1', []),
+  cart: readJSON(KEY.cart, null) ?? readJSON('shop_cart_v1', []),
+  favs: readJSON(KEY.favs, null) ?? readJSON('shop_fav_v1', []),
   stack: [{ name: 'home' }],
   homeY: 0,
   admin: false,
+  role: null,
   sheet: null, // { id, fresh } while the product sheet is open
   sel: {},
   form: {},
   sending: false,
+  geoBusy: false,
+  geoErr: false,
   lastOrder: null,
   myOrders: null,
 };
@@ -45,20 +55,19 @@ function toast(msg) {
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2000);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
 }
 
 function errText(e) {
   const m = String(e?.message || e);
+  const known = {
+    forbidden: 'noAccess', unavailable: 'soldOut', stale: 'stale', too_many: 'tooMany', too_many_open: 'tooManyOpen',
+    name: 'needName', phone: 'needPhone', address: 'needAddress', slot: 'needSlot', limit: 'limitErr',
+    courier: 'needCourier', closed: 'closedHint', no_channel: 'needChannel', demo_post: 'demoPost',
+    bad_id: 'badId', is_owner: 'isOwnerErr', bad_amount: 'restockAmount',
+  };
   if (m === 'auth') return TG.inTg ? t('sessionOld') : t('openInTg');
-  if (m === 'forbidden') return t('noAccess');
-  if (m === 'unavailable') return t('soldOut');
-  if (m === 'too_many') return t('tooMany');
-  if (m === 'name') return t('needName');
-  if (m === 'phone') return t('needPhone');
-  if (m === 'address') return t('needAddress');
-  if (m === 'no_channel') return t('needChannel');
-  if (m === 'demo_post') return t('demoPost');
+  if (known[m]) return t(known[m]);
   if (e instanceof TypeError) return t('errNet');
   return `${t('err')}: ${m}`;
 }
@@ -67,15 +76,21 @@ const prod = (id) => S.catalog?.products.find((p) => p.id === Number(id));
 const settings = () => S.catalog?.settings || {};
 const colorOf = (p, hex) => p?.colors?.find((c) => c.hex === hex);
 const discount = (p) => (p.old_price > p.price ? Math.round((1 - p.price / p.old_price) * 100) : 0);
+const cover = (p) => photosFor(p, colorsFor(p)[0]?.hex ?? p.colors?.[0]?.hex)[0] || p.photos?.[0] || '';
 
 // ---------- cart & favourites ----------
-const saveCart = () => localStorage.setItem('shop_cart_v1', JSON.stringify(S.cart));
-const saveFavs = () => localStorage.setItem('shop_fav_v1', JSON.stringify(S.favs));
+const saveCart = () => localStorage.setItem(KEY.cart, JSON.stringify(S.cart));
+const saveFavs = () => localStorage.setItem(KEY.favs, JSON.stringify(S.favs));
+// A new cart is a new order: forget the retry key of the previous attempt.
+const dropNonce = () => localStorage.removeItem(KEY.nonce);
+
 function cartLines() {
   return S.cart.map((it) => {
     const p = prod(it.id);
-    const ok = !!p && p.in_stock && (!p.sizes?.length || p.sizes.includes(it.size));
-    return { ...it, p, ok, sum: ok ? p.price * it.qty : 0 };
+    const valid = !!p && (!p.sizes?.length || p.sizes.includes(it.size)) && (!p.colors?.length || !!colorOf(p, it.color));
+    const left = valid ? variantQty(p, it.color, it.size) : 0;
+    const ok = valid && left >= it.qty;
+    return { ...it, p, left, ok, sum: ok ? p.price * it.qty : 0 };
   });
 }
 const cartCount = () => cartLines().reduce((a, l) => a + (l.ok ? l.qty : 0), 0);
@@ -84,9 +99,14 @@ const subtotal = () => cartLines().reduce((a, l) => a + l.sum, 0);
 function putInCart(p, size, color) {
   const key = [p.id, size || '', color || ''].join('|');
   const ex = S.cart.find((i) => i.key === key);
-  if (ex) ex.qty = Math.min(99, ex.qty + 1);
+  if (!ex && S.cart.length >= LIMITS.lines) { TG.haptic.err(); toast(t('cartFull')); return false; }
+  const qty = (ex?.qty || 0) + 1;
+  if (qty > Math.min(LIMITS.qty, variantQty(p, color, size))) { TG.haptic.err(); toast(t('maxQty')); return false; }
+  if (ex) ex.qty = qty;
   else S.cart.push({ key, id: p.id, size, color, qty: 1 });
   saveCart();
+  dropNonce();
+  return true;
 }
 
 // ---------- navigation ----------
@@ -191,7 +211,7 @@ function filtered() {
   else if (S.cat) ps = ps.filter((p) => p.category_id === S.cat);
   const q = S.q.trim().toLowerCase();
   if (q) ps = ps.filter((p) => [p.name_uz, p.name_ru, p.desc_uz, p.desc_ru].join(' ').toLowerCase().includes(q));
-  return [...ps].sort((a, b) => Number(b.in_stock) - Number(a.in_stock));
+  return [...ps].sort((a, b) => Number(available(b)) - Number(available(a)));
 }
 
 const heartBtn = (id) => {
@@ -202,20 +222,21 @@ const heartBtn = (id) => {
 function card(p) {
   const off = discount(p);
   const name = L(p, 'name');
-  const img = p.photos?.[0]
-    ? `<img src="${esc(p.photos[0])}" loading="lazy" alt="">`
-    : `<div class="noimg">${icon.image}</div>`;
+  const ok = available(p);
+  const src = cover(p);
+  const img = src ? `<img src="${esc(src)}" loading="lazy" alt="">` : `<div class="noimg">${icon.image}</div>`;
   const badge = off ? `<span class="badge sale">−${off}%</span>` : p.is_new ? `<span class="badge">${t('isNew')}</span>` : '';
-  const tones = p.colors?.length > 1
-    ? `<div class="tones">${p.colors.slice(0, 6).map((c) => `<i style="background:${esc(c.hex)}" title="${esc(L(c, 'name'))}"></i>`).join('')}</div>`
+  const shades = p.track_stock ? colorsFor(p) : p.colors || [];
+  const tones = shades.length > 1
+    ? `<div class="tones">${shades.slice(0, 6).map((c) => `<i style="background:${esc(c.hex)}" title="${esc(L(c, 'name'))}"></i>`).join('')}</div>`
     : '';
-  return `<article class="card${p.in_stock ? '' : ' is-out'}">
+  return `<article class="card${ok ? '' : ' is-out'}">
     <div class="photo-wrap"><button class="photo" data-act="open" data-id="${p.id}" aria-label="${esc(name)}">${img}</button>${badge}${heartBtn(p.id)}</div>
     <button class="title" data-act="open" data-id="${p.id}"><span>${esc(name)}</span></button>
     ${tones}
     <div class="price-row">
       <div class="price">${money(p.price)}${off ? `<s>${fmt(p.old_price)}</s>` : ''}</div>
-      ${p.in_stock
+      ${ok
         ? `<button class="plus" data-act="quick" data-id="${p.id}" aria-label="${t('addCart')}">${icon.plus}</button>`
         : `<span class="out-sm">${t('out')}</span>`}
     </div>
@@ -237,7 +258,7 @@ function gridHTML() {
 function heroHTML() {
   const s = settings();
   const all = S.catalog.products;
-  const withPhoto = all.filter((p) => p.in_stock && p.photos?.length);
+  const withPhoto = all.filter((p) => available(p) && cover(p));
   const cat = typeof S.cat === 'number' ? S.catalog.categories.find((c) => c.id === S.cat) : null;
   let title = t('collection');
   let note = (lang() === 'ru' ? s.tagline_ru || s.tagline_uz : s.tagline_uz || s.tagline_ru) || s.shop_name || t('shop');
@@ -253,7 +274,7 @@ function heroHTML() {
     note = t('models', all.filter((p) => p.category_id === cat.id).length);
     first = withPhoto.find((p) => p.category_id === cat.id);
   }
-  const img = first?.photos[0] || '';
+  const img = first ? cover(first) : '';
   return `<section class="hero">
     ${img ? `<img src="${esc(img)}" alt="">` : ''}
     <small>${esc(note)}</small>
@@ -315,9 +336,12 @@ A.fav = (d, el) => {
 
 A.quick = (d) => {
   const p = prod(d.id);
-  if (!p?.in_stock) return;
-  if (p.sizes?.length > 1 || p.colors?.length > 1) { openProduct(p.id); return; }
-  putInCart(p, p.sizes?.[0] ?? null, p.colors?.[0]?.hex ?? null);
+  if (!available(p)) return;
+  const colors = p.track_stock ? colorsFor(p) : p.colors || [];
+  const hex = colors[0]?.hex ?? null;
+  const sizes = sizesFor(p, hex);
+  if (colors.length > 1 || sizes.length > 1 || (p.sizes?.length && !sizes.length)) { openProduct(p.id); return; }
+  if (!putInCart(p, sizes[0] ?? null, hex)) return;
   TG.haptic.ok();
   toast(t('added'));
   renderTabs();
@@ -336,12 +360,6 @@ V.favs = {
 };
 
 // ---------- product sheet ----------
-// Photo i belongs to colour i when there is exactly one photo per colour.
-const photoPerColor = (p) => p.colors?.length > 1 && p.photos?.length === p.colors.length;
-const photoFor = (p, hex) => {
-  const i = photoPerColor(p) ? p.colors.findIndex((c) => c.hex === hex) : 0;
-  return p?.photos?.[Math.max(0, i)] || '';
-};
 function galleryIndex() {
   const g = sheetEl.querySelector('.gal');
   return g ? Math.round(g.scrollLeft / Math.max(1, g.clientWidth)) : 0;
@@ -349,23 +367,29 @@ function galleryIndex() {
 
 function sheetHTML(p, descOpen) {
   const sel = S.sel;
-  const photos = p.photos?.length ? p.photos : [null];
+  const photos = photosFor(p, sel.color);
+  const shown = photos.length ? photos : [null];
   const off = discount(p);
   const col = colorOf(p, sel.color);
   const s = settings();
+  const colors = p.track_stock ? colorsFor(p) : p.colors || [];
+  const sizes = sizesFor(p, sel.color);
+  const ok = available(p) && (!p.colors?.length || colors.some((c) => c.hex === sel.color));
   const needSize = p.sizes?.length && !sel.size;
+  const left = needSize ? null : variantQty(p, sel.color, sel.size);
   let btn;
-  if (!p.in_stock) btn = `<button class="primary" disabled>${t('out')}</button>`;
+  if (!ok) btn = `<button class="primary" disabled>${t('out')}</button>`;
   else if (sel.added) btn = `<button class="primary" data-act="sheet-cart">${t('goCart')} · ${cartCount()}</button>`;
   else if (needSize) btn = `<button class="primary dim" data-act="sheet-add">${t('chooseSize')}</button>`;
   else btn = `<button class="primary" data-act="sheet-add">${t('toCart')} · ${sel.size ? esc(sel.size) : money(p.price)}</button>`;
+  const note = !ok || !p.track_stock ? '' : left === null ? t('sizesInStock') : left <= 2 ? t('leftN', left) : t('inStockN', left);
   const facts = [];
   if (s.delivery_price) facts.push(t('deliveryFact', money(s.delivery_price)) + (s.free_from ? `. ${t('freeFromFact', money(s.free_from))}` : ''));
   if (s.pickup_address) facts.push(`${t('pickupFact')}: ${esc(s.pickup_address)}`);
   return `
     <div class="gal-wrap">
-      <div class="gal">${photos.map((u) => (u ? `<img src="${esc(u)}" alt="">` : `<div class="noimg-big">${icon.image}</div>`)).join('')}</div>
-      ${photos.length > 1 ? `<div class="dots">${photos.map((_, i) => `<i class="${i === (sel.photo || 0) ? 'on' : ''}"></i>`).join('')}</div>` : ''}
+      <div class="gal">${shown.map((u) => (u ? `<img src="${esc(u)}" alt="">` : `<div class="noimg-big">${icon.image}</div>`)).join('')}</div>
+      ${shown.length > 1 ? `<div class="dots">${shown.map((_, i) => `<i class="${i === (sel.photo || 0) ? 'on' : ''}"></i>`).join('')}</div>` : ''}
       ${off ? `<span class="badge sale">−${off}%</span>` : p.is_new ? `<span class="badge">${t('isNew')}</span>` : ''}
       <button class="round close" data-act="sheet-close" aria-label="${t('close')}">${icon.x}</button>
     </div>
@@ -373,16 +397,17 @@ function sheetHTML(p, descOpen) {
       <h2>${esc(L(p, 'name'))}</h2>
       <div class="unit">${money(p.price)}${off ? `<s>${fmt(p.old_price)}</s>` : ''}</div>
     </div>
-    ${p.in_stock ? '' : `<span class="p-out">${t('out')}</span>`}
-    ${p.colors?.length ? `
+    ${ok ? '' : `<span class="p-out">${t('out')}</span>`}
+    ${colors.length ? `
       <div class="legend">${t('color')} · <span>${esc(L(col, 'name'))}</span></div>
-      <div class="swatches">${p.colors.map((c) => {
+      <div class="swatches">${colors.map((c) => {
         const on = c.hex === sel.color;
         return `<button class="swatch" style="--tone:${esc(c.hex)}" data-act="color" data-hex="${esc(c.hex)}" aria-pressed="${on}" aria-label="${esc(L(c, 'name'))}"><span>${on ? icon.check : ''}</span></button>`;
       }).join('')}</div>` : ''}
-    ${p.sizes?.length ? `
+    ${p.sizes?.length && ok ? `
       <div class="legend">${t('size')}</div>
-      <div class="sizes">${p.sizes.map((z) => `<button class="size${z === sel.size ? ' on' : ''}" data-act="size" data-v="${esc(z)}" aria-pressed="${z === sel.size}">${esc(z)}</button>`).join('')}</div>` : ''}
+      <div class="sizes">${sizes.map((z) => `<button class="size${z === sel.size ? ' on' : ''}" data-act="size" data-v="${esc(z)}" aria-pressed="${z === sel.size}">${esc(z)}</button>`).join('')}</div>` : ''}
+    ${note ? `<div class="stock-note${left !== null && left <= 2 ? ' low' : ''}" aria-live="polite">${esc(note)}</div>` : ''}
     ${btn}
     ${facts.length ? `<div class="facts">${facts.join('<br>')}</div>` : ''}
     ${L(p, 'desc') ? `<details class="desc"${descOpen ? ' open' : ''}><summary>${t('descr')}</summary><p>${esc(L(p, 'desc'))}</p></details>` : ''}`;
@@ -412,12 +437,9 @@ function renderSheet() {
 function openProduct(id) {
   const p = prod(id);
   if (!p) return;
-  S.sel = {
-    color: p.colors?.[0]?.hex ?? null,
-    size: p.sizes?.length === 1 ? p.sizes[0] : null,
-    added: false,
-    photo: 0,
-  };
+  const hex = (p.track_stock ? colorsFor(p) : p.colors || [])[0]?.hex ?? p.colors?.[0]?.hex ?? null;
+  const sizes = sizesFor(p, hex);
+  S.sel = { color: hex, size: sizes.length === 1 && p.sizes?.length ? sizes[0] : null, added: false, photo: 0 };
   S.sheet = { id: p.id, fresh: true };
   renderSheet();
   syncChrome();
@@ -441,7 +463,10 @@ A.color = (d) => {
   const p = prod(S.sheet.id);
   S.sel.color = d.hex;
   S.sel.added = false;
-  S.sel.photo = photoPerColor(p) ? p.colors.findIndex((c) => c.hex === d.hex) : galleryIndex();
+  S.sel.photo = 0;
+  const sizes = sizesFor(p, d.hex);
+  if (S.sel.size && !sizes.includes(S.sel.size)) S.sel.size = null;
+  if (!S.sel.size && sizes.length === 1 && p.sizes?.length) S.sel.size = sizes[0];
   TG.haptic.sel();
   renderSheet();
 };
@@ -454,7 +479,7 @@ A.size = (d) => {
 };
 
 function addToCart(p) {
-  if (!p?.in_stock) return;
+  if (!available(p)) return;
   if (p.sizes?.length && !S.sel.size) {
     TG.haptic.err();
     toast(t('chooseSize'));
@@ -465,7 +490,7 @@ function addToCart(p) {
     }
     return;
   }
-  putInCart(p, S.sel.size, S.sel.color);
+  if (!putInCart(p, S.sel.size, S.sel.color)) return;
   TG.haptic.ok();
   S.sel.added = true;
   S.sel.photo = galleryIndex();
@@ -488,64 +513,93 @@ V.cart = {
     const rows = lines.map((l) => {
       const c = colorOf(l.p, l.color);
       const meta = [c && L(c, 'name'), l.size].filter(Boolean).join(' · ');
-      const ph = l.p ? photoFor(l.p, l.color) : '';
+      const ph = l.p ? photosFor(l.p, l.color)[0] || '' : '';
+      const short = !l.ok && l.left > 0;
       return `<div class="cl">
         <button class="thumb" data-act="open" data-id="${l.id}" aria-label="${esc(l.p ? L(l.p, 'name') : '')}">${ph ? `<img src="${esc(ph)}" alt="">` : ''}</button>
         <div class="grow">
           <div class="cl-name">${esc(l.p ? L(l.p, 'name') : '—')}</div>
           ${meta ? `<div class="cl-meta">${esc(meta)}</div>` : ''}
           ${l.ok
-            ? `<div class="cl-sum">${money(l.sum)}</div>`
-            : `<div class="cl-na">${t('unavailable')}</div><button class="link-btn" data-act="rm" data-key="${esc(l.key)}">${t('remove')}</button>`}
+            ? `<div class="cl-sum">${money(l.sum)}</div>${l.p.track_stock && l.left <= 2 ? `<div class="cl-left">${t('leftN', l.left)}</div>` : ''}`
+            : `<div class="cl-na">${short ? t('onlyLeft', l.left) : t('unavailable')}</div>
+               ${short ? `<button class="link-btn" data-act="keep" data-key="${esc(l.key)}" data-v="${l.left}">${t('keepN', l.left)}</button> · ` : ''}<button class="link-btn" data-act="rm" data-key="${esc(l.key)}">${t('remove')}</button>`}
         </div>
-        ${l.ok ? `<div class="qty"><button data-act="qty" data-key="${esc(l.key)}" data-d="-1" aria-label="${l.qty > 1 ? t('less') : t('remove')}">−</button><span>${l.qty}</span><button data-act="qty" data-key="${esc(l.key)}" data-d="1" aria-label="${t('more')}">+</button></div>` : ''}
+        ${l.ok ? `<div class="qty"><button data-act="qty" data-key="${esc(l.key)}" data-d="-1" aria-label="${l.qty > 1 ? t('less') : t('remove')}">−</button><span>${l.qty}</span><button data-act="qty" data-key="${esc(l.key)}" data-d="1" aria-label="${t('more')}"${l.qty >= Math.min(LIMITS.qty, l.left) ? ' disabled' : ''}>+</button></div>` : ''}
       </div>`;
     }).join('');
     const free = ff && s.delivery_price
       ? `<div class="freebar"><p>${sub >= ff ? t('freeReached') : t('leftForFree', money(ff - sub))}</p><div class="bar"><i style="width:${Math.min(100, Math.round((sub / ff) * 100))}%"></i></div></div>`
       : `<p>${s.delivery_price ? t('cartHint') : t('freeReached')}</p>`;
+    const blocked = lines.some((l) => !l.ok);
     return `${pageTitle(t('cart'))}${rows}
       <div class="cart-total"><div class="jami">${t('total')} · ${money(sub)}</div>${free}</div>
-      <div class="cart-actions"><button class="primary" data-act="checkout"${cartCount() ? '' : ' disabled'}>${t('checkout')}</button></div>`;
+      <div class="cart-actions"><button class="primary" data-act="checkout"${cartCount() && !blocked ? '' : ' disabled'}>${t('checkout')}</button></div>`;
   },
 };
 
 A.qty = (d) => {
   const it = S.cart.find((i) => i.key === d.key);
   if (!it) return;
-  it.qty = Math.max(0, Math.min(99, it.qty + Number(d.d)));
+  const p = prod(it.id);
+  const max = Math.min(LIMITS.qty, variantQty(p, it.color, it.size));
+  const next = Math.max(0, Math.min(max, it.qty + Number(d.d)));
+  if (Number(d.d) > 0 && next === it.qty) { toast(t('maxQty')); return; }
+  it.qty = next;
   if (!it.qty) S.cart = S.cart.filter((i) => i !== it);
   saveCart();
+  dropNonce();
   TG.haptic.sel();
+  render();
+};
+A.keep = (d) => {
+  const it = S.cart.find((i) => i.key === d.key);
+  if (it) it.qty = Number(d.v);
+  saveCart();
+  dropNonce();
   render();
 };
 A.rm = (d) => {
   S.cart = S.cart.filter((i) => i.key !== d.key);
   saveCart();
+  dropNonce();
   TG.haptic.tap();
   render();
 };
-A.checkout = () => { if (cartCount()) startCheckout(); };
+A.checkout = () => { if (cartCount() && cartLines().every((l) => l.ok)) startCheckout(); };
 
 // ---------- checkout ----------
+function openSlot(date) {
+  const clock = deliveryClock();
+  return SLOTS.find((s) => slotOpen(date, s, clock)) || null;
+}
 function startCheckout() {
-  const saved = readJSON('shop_profile_v1', {});
+  const saved = readJSON(KEY.profile, null) ?? readJSON('shop_profile_v1', {});
   const u = TG.user();
   const s = settings();
+  const clock = deliveryClock();
+  const f = S.form;
+  const date = f.date && openSlot(f.date) ? f.date : clock.tomorrow;
   S.form = {
-    name: S.form.name || saved.name || [u?.first_name, u?.last_name].filter(Boolean).join(' '),
-    phone: S.form.phone || saved.phone || '',
-    address: S.form.address || saved.address || '',
-    comment: S.form.comment || '',
-    delivery: S.form.delivery === 'pickup' && s.pickup_address ? 'pickup' : 'courier',
-    payment: S.form.payment === 'card' && s.card_number ? 'card' : 'cash',
+    name: f.name || saved.name || [u?.first_name, u?.last_name].filter(Boolean).join(' '),
+    phone: f.phone || saved.phone || '',
+    address: f.address || saved.address || '',
+    comment: f.comment || '',
+    delivery: f.delivery === 'pickup' && s.pickup_address ? 'pickup' : 'courier',
+    payment: paymentsFor(s).includes(f.payment) ? f.payment : 'cash',
+    date,
+    slot: f.slot && slotOpen(date, f.slot, clock) ? f.slot : openSlot(date),
+    contact: f.contact || saved.contact || 'phone',
+    location: f.location || null,
+    consent: f.consent ?? !!saved.consent,
   };
+  S.geoErr = false;
   go('checkout');
 }
 
-const opt = (key, val, on, title, sub, ic = '') =>
-  `<button class="opt${on ? ' on' : ''}" data-act="setf" data-k="${key}" data-v="${val}" role="radio" aria-checked="${on}">
-    ${ic}<div class="o-main"><div>${esc(title)}</div>${sub ? `<div class="o-sub">${esc(sub)}</div>` : ''}</div>
+const opt = (key, val, on, title, sub, extra = '') =>
+  `<button class="opt${on ? ' on' : ''}" data-act="setf" data-k="${key}" data-v="${val}" role="radio" aria-checked="${on}"${extra}>
+    <div class="o-main"><div>${esc(title)}</div>${sub ? `<div class="o-sub">${esc(sub)}</div>` : ''}</div>
     <span class="o-check">${on ? icon.check : ''}</span></button>`;
 
 V.checkout = {
@@ -557,6 +611,12 @@ V.checkout = {
     const del = deliveryCost(s, f.delivery, sub);
     const courierPrice = deliveryCost(s, 'courier', sub);
     const bad = S.bad || {};
+    const clock = deliveryClock();
+    const minDate = SLOTS.some((x) => slotOpen(clock.today, x, clock)) ? clock.today : clock.tomorrow;
+    const payNote = { cash: t('cashSub'), card: t('cardSub'), click: t('agreeSub'), payme: t('agreeSub') };
+    const geo = f.location
+      ? `<div class="geo on">${icon.check}<span>${t('geoOn')}</span><button class="link-btn" data-act="geo">${t('geoOff')}</button></div>`
+      : `<button class="opt-row-btn" data-act="geo"${S.geoBusy ? ' disabled' : ''}>${icon.pin}${S.geoBusy ? t('geoWait') : t('geo')}</button>${S.geoErr ? `<div class="sec-f warn-text">${t('geoFail')}</div>` : ''}`;
     return `<h1 class="page-title">${t('checkout')}</h1>
       <div class="sec-h">${t('contacts')}</div>
       <div class="sec">
@@ -570,12 +630,26 @@ V.checkout = {
         ${s.pickup_address ? opt('delivery', 'pickup', f.delivery === 'pickup', t('pickup'), `${s.pickup_address} · ${t('free')}`) : ''}
       </div>
       ${f.delivery === 'courier' ? `<div class="sec" style="margin-top:12px">
-        <label class="field${bad.address ? ' bad' : ''}"><span>${t('address')}</span><textarea rows="2" data-bind="form.address" placeholder="${t('addressPh')}" autocomplete="street-address" maxlength="300">${esc(f.address)}</textarea></label>
+        <label class="field${bad.address ? ' bad' : ''}"><span>${f.location ? t('addressOptional') : t('address')}</span><textarea rows="2" data-bind="form.address" placeholder="${t('addressPh')}" autocomplete="street-address" maxlength="300">${esc(f.address)}</textarea></label>
+        ${geo}
       </div>` : ''}
+      <div class="sec-h">${f.delivery === 'pickup' ? t('whenPickup') : t('when')}</div>
+      <div class="sec${bad.slot ? ' bad-sec' : ''}">
+        <label class="field"><span>${t('date')}</span><input class="in" type="date" data-bind="form.date" value="${esc(f.date)}" min="${minDate}" max="${clock.last}"></label>
+        <div role="radiogroup">${SLOTS.map((x, i) => {
+          const open = slotOpen(f.date, x, clock);
+          return opt('slot', x, f.slot === x && open, x, open ? t(`slot${i}`) : t('slotPast'), open ? '' : ' disabled');
+        }).join('')}</div>
+      </div>
+      <div class="sec-f">${t('whenHint')}</div>
+      <div class="sec-h">${t('contactWay')}</div>
+      <div class="sec" role="radiogroup">
+        ${opt('contact', 'phone', f.contact !== 'telegram', t('byPhone'), t('byPhoneSub'))}
+        ${opt('contact', 'telegram', f.contact === 'telegram', t('byTg'), t('byTgSub'))}
+      </div>
       <div class="sec-h">${t('payment')}</div>
       <div class="sec" role="radiogroup">
-        ${opt('payment', 'cash', f.payment === 'cash', t('cash'), t('cashSub'))}
-        ${s.card_number ? opt('payment', 'card', f.payment === 'card', t('card'), t('cardSub')) : ''}
+        ${paymentsFor(s).map((m) => opt('payment', m, f.payment === m, t(m === 'cash' ? 'cash' : m === 'card' ? 'card' : m), payNote[m])).join('')}
       </div>
       <div class="sec-h">${t('comment')}</div>
       <div class="sec">
@@ -586,7 +660,9 @@ V.checkout = {
         <div class="sum-row"><span>${t('goods')} · ${cartCount()}</span><span>${money(sub)}</span></div>
         <div class="sum-row"><span>${t('delivery')}</span><span>${del ? money(del) : t('free')}</span></div>
         <div class="sum-row total"><span>${t('total')}</span><span>${money(sub + del)}</span></div>
-      </div></div>`;
+      </div></div>
+      <label class="consent${bad.consent ? ' bad' : ''}"><input type="checkbox" data-bind="form.consent"${f.consent ? ' checked' : ''}>
+        <span>${t('consent')} · <button class="link-btn" data-act="terms">${t('terms')}</button></span></label>`;
   },
   main() {
     const total = subtotal() + deliveryCost(settings(), S.form.delivery, subtotal());
@@ -594,29 +670,67 @@ V.checkout = {
   },
 };
 
-A.setf = (d) => { S.form[d.k] = d.v; TG.haptic.sel(); render(); };
+A.setf = (d, el) => {
+  if (el.disabled) return;
+  S.form[d.k] = d.v;
+  TG.haptic.sel();
+  render();
+};
 A['share-phone'] = async () => {
   const ph = await TG.requestPhone();
-  if (ph) { S.form.phone = ph.startsWith('+') ? ph : `+${ph}`; render(); }
+  if (ph) { S.form.phone = normalizePhone(ph) || (ph.startsWith('+') ? ph : `+${ph}`); render(); }
+};
+A.geo = async () => {
+  if (S.form.location) { S.form.location = null; render(); return; }
+  S.geoBusy = true;
+  S.geoErr = false;
+  render();
+  const loc = await TG.getLocation();
+  S.geoBusy = false;
+  if (cur().name !== 'checkout') return;
+  if (loc) { S.form.location = loc; TG.haptic.ok(); } else { S.geoErr = true; TG.haptic.err(); }
+  if (S.bad) delete S.bad.address;
+  render();
+};
+A.terms = () => go('terms');
+
+V.terms = {
+  title: () => t('termsTitle'),
+  html() {
+    const s = settings();
+    const contact = String(s.contact || '').trim();
+    const shown = contact ? (contact.startsWith('@') || /^https?:/.test(contact) ? contact : `@${contact}`) : '';
+    return `<h1 class="page-title">${t('termsTitle')}</h1>
+      <div class="terms">${t('termsBody', s.shop_name || t('shop'), s.seller_info || '', shown).map((x) => `<p>${esc(x)}</p>`).join('')}</div>`;
+  },
 };
 
 async function submitOrder() {
   if (S.sending) return;
   const f = S.form;
+  const phone = normalizePhone(f.phone);
   const bad = {
     name: !f.name.trim(),
-    phone: f.phone.replace(/\D/g, '').length < 9,
-    address: f.delivery === 'courier' && !f.address.trim(),
+    phone: !phone,
+    address: f.delivery === 'courier' && f.address.trim().length < 3 && !f.location,
+    slot: !slotOpen(f.date, f.slot),
+    consent: !f.consent,
   };
-  if (bad.name || bad.phone || bad.address) {
+  const first = ['name', 'phone', 'address', 'slot', 'consent'].find((k) => bad[k]);
+  if (first) {
     S.bad = bad;
     TG.haptic.err();
     render();
-    toast(bad.name ? t('needName') : bad.phone ? t('needPhone') : t('needAddress'));
+    toast(t({ name: 'needName', phone: 'needPhone', address: 'needAddress', slot: 'needSlot', consent: 'needConsent' }[first]));
+    root.querySelector('.bad, .bad-sec')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     return;
   }
   S.bad = {};
-  localStorage.setItem('shop_profile_v1', JSON.stringify({ name: f.name.trim(), phone: f.phone.trim(), address: f.address.trim() }));
+  f.phone = phone;
+  localStorage.setItem(KEY.profile, JSON.stringify({ name: f.name.trim(), phone, address: f.address.trim(), contact: f.contact, consent: true }));
+  // The same key for every retry of this cart: a lost answer and a second tap still make one order.
+  let nonce = localStorage.getItem(KEY.nonce);
+  if (!nonce) { nonce = crypto.randomUUID(); localStorage.setItem(KEY.nonce, nonce); }
   S.sending = true;
   updateMain();
   try {
@@ -625,31 +739,44 @@ async function submitOrder() {
     const res = await api.call('order', {
       items,
       lang: lang(),
-      customer: { name: f.name, phone: f.phone, delivery: f.delivery, address: f.address, comment: f.comment, payment: f.payment },
+      nonce,
+      customer: {
+        name: f.name, phone, delivery: f.delivery, address: f.address, comment: f.comment, payment: f.payment,
+        date: f.date, slot: f.slot, contact: f.contact, location: f.delivery === 'courier' ? f.location : null,
+      },
     });
-    S.lastOrder = { ...res, payment: f.payment };
+    S.lastOrder = { ...res, payment: f.payment, date: f.date, slot: f.slot };
     S.cart = [];
     saveCart();
+    dropNonce();
     S.form.comment = '';
+    S.form.location = null;
     S.myOrders = null;
     S.sending = false;
     TG.haptic.ok();
+    S.catalog = await api.loadCatalog().catch(() => S.catalog);
     S.stack = [{ name: 'home' }, { name: 'done' }];
     render(0);
   } catch (e) {
     S.sending = false;
     updateMain();
     TG.haptic.err();
-    if (e.message === 'unavailable') {
+    if (e.message === 'unavailable' || e.message === 'stale') {
+      dropNonce();
       S.catalog = await api.loadCatalog().catch(() => S.catalog);
       S.stack = [{ name: 'cart' }];
       render(0);
+    } else if (e.message === 'slot') {
+      S.form.date = deliveryClock().tomorrow;
+      S.form.slot = openSlot(S.form.date);
+      render();
     }
     TG.alertBox(errText(e));
   }
 }
 
 // ---------- done ----------
+const dmy = (d) => (d ? String(d).split('-').reverse().join('.') : '');
 V.done = {
   title: () => t('yourOrder'),
   html() {
@@ -660,10 +787,13 @@ V.done = {
           <div class="pc-num">${esc(s.card_number)}</div>${s.card_owner ? `<div class="muted">${esc(s.card_owner)}</div>` : ''}
           <button class="link-btn" data-act="copy" data-v="${esc(s.card_number.replace(/\s/g, ''))}">${t('copy')}</button>
           <p class="muted sm">${t('payHint')}</p></div>`
-      : '';
+      : o.payment === 'click' || o.payment === 'payme'
+        ? `<div class="paycard"><div class="muted sm">${t(`pay_${o.payment}`)}</div><p class="muted sm">${t('agreeDone')}</p></div>`
+        : '';
     return `<div class="done"><div class="done-ic">${icon.check}</div>
       <h2>${t('thanks')}</h2>
       <p class="muted">${t('orderNo', o.id)} · ${money(o.total)}</p>
+      ${o.date ? `<p class="muted">${t('deliveryWhen')}: ${esc(dmy(o.date))} · ${esc(o.slot)}</p>` : ''}
       <p class="muted">${t('thanksHint')}</p>${card}
       <button class="secondary" data-act="tab" data-v="profile">${t('myOrders')}</button></div>`;
   },
@@ -680,16 +810,34 @@ const dateStr = (iso) => {
   return `${two(d.getDate())}.${two(d.getMonth() + 1)} ${two(d.getHours())}:${two(d.getMinutes())}`;
 };
 
+function orderCard(o) {
+  const items = o.items.map((i) => {
+    const meta = [i.color && L(i.color, 'name'), i.size].filter(Boolean).join(' · ');
+    return `<div>${esc(L(i, 'name'))}${meta ? ` · ${esc(meta)}` : ''} × ${i.qty}</div>`;
+  }).join('');
+  const rows = [
+    o.delivery_date ? `🗓 ${esc(dmy(o.delivery_date))} · ${esc(o.delivery_slot)}` : '',
+    o.delivery === 'pickup' ? `🏬 ${t('pickup')}` : o.address ? `🚚 ${esc(o.address)}` : '',
+    o.payment ? `💳 ${t(`pay_${o.payment}`)}` : '',
+  ].filter(Boolean).map((x) => `<div>${x}</div>`).join('');
+  const courier = o.status === 'shipping' && o.courier
+    ? `<div class="courier-box"><div><small>${t('courierLbl')}</small><b>${esc(o.courier.name)}</b></div><a class="btn ghost" href="tel:${esc(o.courier.phone)}">${icon.phone}${esc(o.courier.phone)}</a></div>`
+    : '';
+  return `<div class="ocard">
+      <div class="ocard-top"><b>${t('orderNo', o.id)}</b><span class="pill st-${o.status}">${t(`st_${o.status}`)}</span></div>
+      <div class="ocard-items">${esc(dateStr(o.created_at))}${o.status !== 'canceled' ? ` · <span class="paid-tag${o.paid ? ' on' : ''}">${t(o.paid ? 'paid' : 'unpaid')}</span>` : ''}</div>
+      <div class="ocard-lines">${items}</div>
+      ${rows ? `<div class="ocard-meta">${rows}</div>` : ''}
+      ${courier}
+      <div class="ocard-total">${money(o.total)}</div>
+    </div>`;
+}
+
 function ordersHTML() {
   if (S.myOrders === null) return spinner();
   if (S.myOrders.error) return emptyBlock(icon.receipt, t('err'), S.myOrders.error, `<button class="btn" data-act="orders-reload">${t('retry')}</button>`);
   if (!S.myOrders.length) return emptyBlock(icon.receipt, t('noOrders'), t('noOrdersHint'));
-  return S.myOrders.map((o) => `
-    <div class="ocard">
-      <div class="ocard-top"><b>${t('orderNo', o.id)}</b><span class="pill st-${o.status}">${t(`st_${o.status}`)}</span></div>
-      <div class="ocard-items">${esc(dateStr(o.created_at))} · ${esc(itemsLine(o))}</div>
-      <div class="ocard-total">${money(o.total)}</div>
-    </div>`).join('');
+  return S.myOrders.map(orderCard).join('');
 }
 
 V.profile = {
@@ -701,7 +849,7 @@ V.profile = {
     let h = pageTitle(t('profile'));
     if (u) {
       h += `<div class="me"><div class="ava">${u.photo_url ? `<img src="${esc(u.photo_url)}" alt="">` : esc(initials(name) || '?')}</div>
-        <div class="grow"><b>${esc(name)}</b><small>${u.username ? `@${esc(u.username)} · ` : ''}ID ${esc(u.id)}</small></div></div>`;
+        <div class="grow"><b>${esc(name)}</b><small>${u.username ? `@${esc(u.username)} · ` : ''}ID ${esc(u.id)}${S.role === 'manager' ? ` · ${t('roleManager')}` : ''}</small></div></div>`;
     } else if (!api.isDemo) {
       h += `<p class="pf-note">${t('openInTg')}</p>`;
     }
@@ -745,12 +893,22 @@ const onInput = (e) => {
     return;
   }
   if (el.dataset.upload !== undefined && e.type === 'change') { A.upload?.(el); return; }
+  if (el.dataset.search !== undefined) { A.search?.(el); return; }
+  if (el.dataset.stock !== undefined) { A.stockInput?.(el); return; }
   const path = el.dataset.bind;
   if (!path) return;
   setPath(S, path, el.type === 'checkbox' ? el.checked : el.value);
   if (el.closest('.field.bad')) el.closest('.field').classList.remove('bad');
   if (path.startsWith('form.') && S.bad) delete S.bad[path.slice(5)];
+  if (path === 'form.consent') el.closest('.consent')?.classList.remove('bad');
+  // A new date may close or open the time slots.
+  if (path === 'form.date' && e.type === 'change') {
+    if (!slotOpen(S.form.date, S.form.slot)) S.form.slot = openSlot(S.form.date);
+    render();
+    return;
+  }
   if (el.dataset.live !== undefined) updateMain();
+  A.bound?.(path, el, e);
 };
 root.addEventListener('input', onInput);
 root.addEventListener('change', onInput);
@@ -759,6 +917,11 @@ root.addEventListener('change', onInput);
 async function loadCatalog() {
   S.catalog = await api.loadCatalog();
 }
+
+const admin = installAdmin({
+  S, V, A, render, go, back, reset, cur, toast, esc, errText, updateMain, spinner, emptyBlock, dateStr, itemsLine,
+  reloadCatalog: async () => { await loadCatalog(); },
+});
 
 async function boot() {
   S.loadErr = null;
@@ -776,19 +939,20 @@ async function boot() {
   S.favs = S.favs.filter((id) => prod(id));
   saveCart();
   saveFavs();
+  localStorage.removeItem('shop_cart_v1');
+  localStorage.removeItem('shop_fav_v1');
   render();
   const sp = TG.startParam();
   if (/^p_\d+$/.test(sp) && prod(sp.slice(2)) && S.stack.length === 1) openProduct(sp.slice(2));
   api.call('me').then((r) => {
     S.admin = !!r.admin;
-    if (cur().name === 'profile') render();
+    S.role = r.role || (r.admin ? 'owner' : null);
+    // Links from the team's Telegram messages: o_<id> opens the order, rs_<id> the stock of a product.
+    if (S.admin && /^o_\d+$/.test(sp)) admin.openOrder(Number(sp.slice(2)));
+    else if (S.admin && S.role === 'owner' && /^rs_\d+$/.test(sp)) admin.openStock(Number(sp.slice(3)));
+    else if (cur().name === 'profile') render();
   }).catch(() => { /* outside Telegram or not an admin */ });
 }
-
-installAdmin({
-  S, V, A, render, go, back, reset, cur, toast, esc, errText, updateMain, spinner, emptyBlock, dateStr, itemsLine,
-  reloadCatalog: async () => { await loadCatalog(); },
-});
 
 TG.init();
 boot();
