@@ -469,3 +469,104 @@ revoke all on function public.shop_take_waits(bigint) from public, anon, authent
 grant execute on function public.shop_take_waits(bigint) to service_role;
 revoke all on function public.shop_bought_together() from public;
 grant execute on function public.shop_bought_together() to anon, authenticated, service_role;
+
+-- ---------------------------------------------------------------- v4: lower prices on favourites, morning summary
+-- Favourites of each buyer, with the lowest price they have seen or been told about.
+create table if not exists public.fav_watch (
+  tg_user_id bigint not null,
+  product_id bigint not null references public.products (id) on delete cascade,
+  price integer not null,
+  created_at timestamptz not null default now(),
+  primary key (tg_user_id, product_id)
+);
+create index if not exists fav_watch_product_idx on public.fav_watch (product_id);
+alter table public.fav_watch enable row level security;
+grant all on public.fav_watch to service_role;
+
+-- The morning summary is on (9:00 Tashkent, "running out" = 2 or fewer) unless the owner changed it.
+update public.shop_settings set data = data || '{"digest_hour": 9, "low_stock": 2}'::jsonb where id = 1 and not data ? 'digest_hour';
+
+-- Replace a buyer's favourites. A new favourite starts at today's price; one kept keeps its price.
+create or replace function public.shop_set_favs(p_user bigint, p_ids bigint[]) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  delete from public.fav_watch where tg_user_id = p_user and not (product_id = any (coalesce(p_ids, '{}')));
+  insert into public.fav_watch (tg_user_id, product_id, price)
+    select p_user, id, price from public.products where id = any (coalesce(p_ids, '{}')) and visible
+    on conflict (tg_user_id, product_id) do nothing;
+  select count(*) into n from public.fav_watch where tg_user_id = p_user;
+  return n;
+end $$;
+
+-- A product got cheaper: take the buyers whose favourite price is higher, remember the new price,
+-- and return those who get the shop's messages. Nothing is taken while the product cannot be bought.
+create or replace function public.shop_take_price_drops(p_id bigint) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare p public.products; taken jsonb;
+begin
+  select * into p from public.products where id = p_id;
+  if not found or not p.visible or p.price <= 0 then return '[]'::jsonb; end if;
+  if not (case when p.track_stock then exists (select 1 from jsonb_each_text(p.stock) s where s.value::int > 0) else p.in_stock end) then
+    return '[]'::jsonb;
+  end if;
+  with moved as (
+    update public.fav_watch w set price = p.price
+      from public.fav_watch o
+     where w.product_id = p_id and w.price > p.price
+       and o.tg_user_id = w.tg_user_id and o.product_id = w.product_id
+    returning w.tg_user_id, o.price as was)
+  select coalesce(jsonb_agg(jsonb_build_object('tg_user_id', m.tg_user_id, 'was', m.was, 'lang', coalesce(c.lang, 'uz'))), '[]'::jsonb)
+    into taken
+    from moved m left join public.customers c on c.tg_user_id = m.tg_user_id
+   where coalesce(c.news, true) and not coalesce(c.blocked, false);
+  return taken;
+end $$;
+
+-- The morning summary: orders of one day, new orders waiting, and stock that is running out.
+create or replace function public.shop_digest(p_since timestamptz, p_until timestamptz, p_low int) returns jsonb
+language sql stable security definer set search_path = public as $$
+  with o as (select * from public.orders where created_at >= p_since and created_at < p_until),
+  live as (select * from o where status <> 'canceled'),
+  lines as (
+    select (i->>'id')::bigint as id, i->>'name_uz' as name_uz, i->>'name_ru' as name_ru, (i->>'qty')::int as qty
+      from live, jsonb_array_elements(live.items) i),
+  st as (
+    select p.id, p.name_uz, p.name_ru, p.colors, s.key, s.value::int as n
+      from public.products p, jsonb_each_text(p.stock) s
+     where p.visible and p.track_stock and s.value::int <= p_low)
+  select jsonb_build_object(
+    'orders', (select count(*) from o),
+    'canceled', (select count(*) from o where status = 'canceled'),
+    'revenue', (select coalesce(sum(total), 0) from live),
+    'items', (select coalesce(sum(qty), 0) from lines),
+    'top', (select to_jsonb(t) from (
+      select id, max(name_uz) as name_uz, max(name_ru) as name_ru, sum(qty) as qty
+        from lines group by id order by sum(qty) desc, id limit 1) t),
+    'customers', (select count(*) from public.customers where first_seen >= p_since and first_seen < p_until),
+    'waiting', (select count(*) from public.orders where status = 'new'),
+    'low', (select coalesce(jsonb_agg(x), '[]'::jsonb) from (select * from st where n > 0 order by n, name_ru, key limit 60) x),
+    'low_n', (select count(*) from st where n > 0),
+    'out', (select coalesce(jsonb_agg(x), '[]'::jsonb) from (select * from st where n = 0 order by name_ru, key limit 60) x),
+    'out_n', (select count(*) from st where n = 0));
+$$;
+
+-- One summary a day: the first run that claims the day sends it.
+create or replace function public.shop_claim_digest(p_day text) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  insert into public.shop_kv (key, value) values ('digest_day', p_day)
+  on conflict (key) do update set value = excluded.value where public.shop_kv.value < excluded.value;
+  get diagnostics n = row_count;
+  return n > 0;
+end $$;
+
+revoke all on function public.shop_set_favs(bigint, bigint[]) from public, anon, authenticated;
+revoke all on function public.shop_take_price_drops(bigint) from public, anon, authenticated;
+revoke all on function public.shop_digest(timestamptz, timestamptz, int) from public, anon, authenticated;
+revoke all on function public.shop_claim_digest(text) from public, anon, authenticated;
+grant execute on function public.shop_set_favs(bigint, bigint[]) to service_role;
+grant execute on function public.shop_take_price_drops(bigint) to service_role;
+grant execute on function public.shop_digest(timestamptz, timestamptz, int) to service_role;
+grant execute on function public.shop_claim_digest(text) to service_role;

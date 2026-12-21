@@ -5,7 +5,9 @@ import { t, lang, L, money, fmt } from './i18n.js';
 import * as TG from './tg.js';
 import * as api from './api.js';
 import { icon } from './icons.js';
-import { cleanCourier, totalStock, variantKeys, vkey, photosFor, LIMITS, STATUSES, parseSizeChart, REMIND_HOURS, cleanCode } from './shared.js';
+import {
+  cleanCourier, totalStock, variantKeys, vkey, photosFor, LIMITS, STATUSES, parseSizeChart, REMIND_HOURS, cleanCode, DIGEST_HOURS, LOW_STOCK,
+} from './shared.js';
 
 const QUICK_COLORS = [
   ['#1f1f22', 'Qora', 'Чёрный'], ['#f7f6f2', 'Oq', 'Белый'], ['#a7a9ac', 'Kulrang', 'Серый'],
@@ -401,7 +403,7 @@ export function installAdmin(ctx) {
         const c = p.colors?.find((x) => x.hex === hex);
         const qty = Number(p.stock?.[key]) || 0;
         if (S.adm.stockFilter === 'out' && qty !== 0) continue;
-        if (S.adm.stockFilter === 'low' && !(qty >= 1 && qty <= 2)) continue;
+        if (S.adm.stockFilter === 'low' && !(qty >= 1 && qty <= lowLimit())) continue;
         const text = [p.name_uz, p.name_ru, c?.name_uz, c?.name_ru, size].join(' ').toLowerCase();
         if (q && !text.includes(q)) continue;
         rows.push({ p, key, c, size, qty });
@@ -409,6 +411,8 @@ export function installAdmin(ctx) {
     }
     return rows.sort((a, b) => a.qty - b.qty || L(a.p, 'name').localeCompare(L(b.p, 'name')));
   }
+  // "Running out" is what the owner chose for the morning summary (2 by default).
+  function lowLimit() { return Number(S.adm.data?.settings?.low_stock) || 2; }
   function stockList() {
     const rows = variantRows();
     if (!rows.length) return emptyBlock(icon.box, t('nothing'));
@@ -418,7 +422,7 @@ export function installAdmin(ctx) {
       return `<button class="row" data-act="adm-restock" data-id="${x.p.id}" data-key="${esc(x.key)}">
         <div class="row-img">${ph ? `<img src="${esc(ph)}" alt="" loading="lazy">` : ''}</div>
         <div class="row-main"><div class="row-title">${esc(L(x.p, 'name'))}</div><div class="row-sub">${x.c ? `<i class="dot" style="background:${esc(x.c.hex)}"></i>` : ''}${esc(meta || '—')}</div></div>
-        <div class="row-end"><b class="qty-n${x.qty === 0 ? ' out' : x.qty <= 2 ? ' low' : ''}">${x.qty}</b></div>${icon.plus}
+        <div class="row-end"><b class="qty-n${x.qty === 0 ? ' out' : x.qty <= lowLimit() ? ' low' : ''}">${x.qty}</b></div>${icon.plus}
       </button>`;
     }).join('')}</div>`;
   }
@@ -923,7 +927,8 @@ export function installAdmin(ctx) {
     }
     if (cur().name === 'admin' && S.adm.tab === 'report') render();
   }
-  TAB_HTML.report = () => {
+  TAB_HTML.report = () => reportBody() + digestHTML();
+  function reportBody() {
     const chips = `<div class="chips sub">${PERIODS.map(([k, label]) =>
       `<button class="chip${S.adm.period === k ? ' on' : ''}" data-act="report-period" data-v="${k}">${t(label)}</button>`).join('')}</div>`;
     const r = S.adm.report;
@@ -957,6 +962,45 @@ export function installAdmin(ctx) {
       ${top ? `<div class="sec-h">${t('rTop')}</div><div class="sec">${top}</div>` : ''}
       ${reviews ? `<div class="sec-h">${t('rReviews')}</div><div class="sec">${reviews}</div>` : ''}
       ${exportBtn}`;
+  }
+  // The morning summary in the bot: the hour (Tashkent), what counts as running out, and a test send.
+  function digestHTML() {
+    const st = S.adm.data.settings || {};
+    const hour = Number(st.digest_hour) || 0;
+    const low = Number(st.low_stock) || 2;
+    const chip = (k, v, on, label) => `<button class="chip${on ? ' on' : ''}" data-act="digest-set" data-k="${k}" data-v="${v}">${label}</button>`;
+    return `
+      <div class="sec-h" style="margin-top:26px">${t('digestTitle')}</div>
+      <div class="chips sub">${DIGEST_HOURS.map((h) => chip('digest_hour', h, hour === h, h ? `${h}:00` : t('off'))).join('')}</div>
+      <div class="sec-f">${t('digestHint')}</div>
+      <div class="sec-h">${t('lowStockLbl')}</div>
+      <div class="chips sub">${LOW_STOCK.map((n) => chip('low_stock', n, low === n, t('lowN', n))).join('')}</div>
+      <div class="sec" style="margin-top:12px"><button class="opt-row-btn" data-act="digest-now"${S.adm.digestBusy ? ' disabled' : ''}>${icon.send}${S.adm.digestBusy ? t('digestBusy') : t('digestNow')}</button></div>
+      <div class="sec-f">${t('digestNowHint')}</div>`;
+  }
+  A['digest-set'] = async (d) => {
+    if (d.k !== 'digest_hour' && d.k !== 'low_stock') return;
+    try {
+      const { settings } = await api.call('admin.save_settings', { settings: { ...S.adm.data.settings, [d.k]: Number(d.v) } });
+      S.adm.data.settings = settings;
+      S.sedit = { ...settings };
+      TG.haptic.sel();
+      toast(t('saved'));
+      render();
+    } catch (e) { fail(e); }
+  };
+  A['digest-now'] = async () => {
+    if (S.adm.digestBusy) return;
+    S.adm.digestBusy = true;
+    render();
+    try {
+      await TG.ensureWriteAccess();
+      await api.call('admin.digest', { lang: lang() });
+      TG.haptic.ok();
+      toast(t('digestSent'));
+    } catch (e) { fail(e); }
+    S.adm.digestBusy = false;
+    if (cur().name === 'admin') render();
   };
   A['report-export'] = async () => {
     if (S.adm.exporting) return;
@@ -1266,6 +1310,14 @@ export function installAdmin(ctx) {
       go('admin');
       load();
       openOrder(id);
+    },
+    openTab(tab, stockFilter) {
+      S.adm.tab = tab;
+      if (stockFilter) S.adm.stockFilter = stockFilter;
+      S.adm.stockProduct = null;
+      S.stack = [{ name: 'profile' }];
+      go('admin');
+      load();
     },
     openStock(id) {
       S.adm.tab = 'stock';

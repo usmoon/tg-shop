@@ -8,7 +8,7 @@
 //      added by an owner in the mini app (table staff) and may only work with orders.
 //   3. GET ?action=setup — registers the webhook, the menu button and the bot commands.
 //   4. POST {action: 'cron', key} every few minutes from the database scheduler (supabase/cron.sql):
-//      cart reminders and the news broadcast, a batch at a time.
+//      the owners' morning summary, cart reminders and the news broadcast, a batch at a time.
 //
 // Secrets (Edge Functions → Secrets):
 //   TELEGRAM_BOT_TOKEN  token from @BotFather
@@ -16,7 +16,8 @@
 //   WEBAPP_URL          https address of the mini app (GitHub Pages)
 //   APP_LINK            optional, e.g. https://t.me/MyShopBot/shop — default https://t.me/<bot> (Main Mini App)
 // "Verify JWT" must be OFF for this function (Telegram does not send a JWT).
-// The database needs supabase/schema.sql (v3): stock, order functions, staff, promo codes, buyers, news.
+// The database needs supabase/schema.sql (v4): stock, order functions, staff, promo codes, buyers, news,
+// favourites for lower prices, the morning summary.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
@@ -122,6 +123,21 @@ const TX = {
     unsub: '🔕 Yangiliklarni olmaslik',
     unsubbed: 'Yangiliklar endi kelmaydi. Qayta yoqish: do‘kon → Profil.',
     exportCaption: (n: number, period: string) => `📊 Buyurtmalar: ${n} ta · ${period}`,
+    priceDrop: (name: string) => `📉 Arzonlashdi: <b>${name}</b>`,
+    priceDropHint: 'Bu mahsulot sevimlilaringizda ♡',
+    digestHead: (day: string) => `☀️ <b>Kechagi hisobot · ${day}</b>`,
+    dOrders: (n: number, c: number) => `🛍 Buyurtmalar: ${n}${c ? ` (bekor qilingan: ${c})` : ''}`,
+    dNoOrders: '🛍 Kecha buyurtma bo‘lmadi.',
+    dRevenue: 'Tushum', dAvg: 'o‘rtacha chek',
+    dItems: (n: number) => `📦 Sotildi: ${n} dona`,
+    dTop: (name: string, n: number) => `🏆 Eng ko‘p sotilgan: ${name} — ${n} dona`,
+    dCustomers: (n: number) => `👥 Yangi xaridorlar: ${n}`,
+    dWaiting: (n: number) => `⏳ Javob kutayotgan yangi buyurtmalar: ${n}`,
+    dLow: (n: number) => `🟠 Tugab bormoqda (≤ ${n} dona):`,
+    dOut: '🔴 Tugadi:',
+    dMore: (n: number) => `…yana ${n} ta`,
+    dStockOk: '✅ Qoldiqlar joyida',
+    dOrdersBtn: '📋 Buyurtmalar', dStockBtn: '📦 Qoldiqlar',
     periods: { today: 'bugun', '7d': '7 kun', '30d': '30 kun', all: 'butun davr' } as Record<string, string>,
     yes: 'Ha', no: 'Yo‘q',
     payShort: { cash: 'Naqd', card: 'Karta', click: 'Click', payme: 'Payme' } as Record<string, string>,
@@ -192,6 +208,21 @@ const TX = {
     unsub: '🔕 Не получать новости',
     unsubbed: 'Новости больше не придут. Включить снова: магазин → Профиль.',
     exportCaption: (n: number, period: string) => `📊 Заказы: ${n} · ${period}`,
+    priceDrop: (name: string) => `📉 Подешевело: <b>${name}</b>`,
+    priceDropHint: 'Этот товар у вас в избранном ♡',
+    digestHead: (day: string) => `☀️ <b>Сводка за вчера · ${day}</b>`,
+    dOrders: (n: number, c: number) => `🛍 Заказов: ${n}${c ? ` (отменено: ${c})` : ''}`,
+    dNoOrders: '🛍 Вчера заказов не было.',
+    dRevenue: 'Выручка', dAvg: 'средний чек',
+    dItems: (n: number) => `📦 Продано: ${n} шт.`,
+    dTop: (name: string, n: number) => `🏆 Хит дня: ${name} — ${n} шт.`,
+    dCustomers: (n: number) => `👥 Новых покупателей: ${n}`,
+    dWaiting: (n: number) => `⏳ Новых заказов ждут ответа: ${n}`,
+    dLow: (n: number) => `🟠 Заканчиваются (≤ ${n} шт.):`,
+    dOut: '🔴 Закончились:',
+    dMore: (n: number) => `…и ещё ${n}`,
+    dStockOk: '✅ С остатками всё в порядке',
+    dOrdersBtn: '📋 Заказы', dStockBtn: '📦 Остатки',
     periods: { today: 'сегодня', '7d': '7 дней', '30d': '30 дней', all: 'всё время' } as Record<string, string>,
     yes: 'Да', no: 'Нет',
     payShort: { cash: 'Наличные', card: 'Карта', click: 'Click', payme: 'Payme' } as Record<string, string>,
@@ -206,14 +237,16 @@ export const STATUSES = ['new', 'accepted', 'shipping', 'done', 'canceled'];
 export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
-  waits: 30, chart: 1500, news: 800, review: 1000,
+  waits: 30, chart: 1500, news: 800, review: 1000, favs: 100,
 };
 const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
-  'pay_click', 'pay_payme', 'seller_info', 'remind_hours',
+  'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
+export const DIGEST_HOURS = [0, 8, 9, 10, 12];
+export const LOW_STOCK = [1, 2, 3, 5];
 const str = (v: unknown, max: number) => String(v ?? '').trim().slice(0, max);
 const int = (v: unknown) => {
   const n = Math.round(Number(String(v ?? '').replace(/[^\d.-]/g, '')));
@@ -331,6 +364,8 @@ export function cleanSettings(s: Row) {
     else if (k === 'admin_lang') out[k] = s[k] === 'ru' ? 'ru' : 'uz';
     else if (k === 'pay_click' || k === 'pay_payme') out[k] = s[k] !== false;
     else if (k === 'remind_hours') out[k] = REMIND_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
+    else if (k === 'digest_hour') out[k] = DIGEST_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
+    else if (k === 'low_stock') out[k] = LOW_STOCK.includes(Number(s[k])) ? Number(s[k]) : 2;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
   return out;
@@ -372,6 +407,10 @@ export function promoProblem(promo: Row | null, subtotal: number, clock = delive
 export function promoDiscount(promo: Row | null, subtotal: number) {
   if (!promo) return 0;
   return promo.kind === 'amount' ? Math.min(Number(promo.value), subtotal) : Math.floor((subtotal * Number(promo.value)) / 100);
+}
+export function cleanFavs(ids: unknown) {
+  const out = (Array.isArray(ids) ? ids : []).map((n) => Math.floor(Number(n))).filter((n) => Number.isSafeInteger(n) && n > 0);
+  return [...new Set(out)].slice(0, LIMITS.favs);
 }
 export function cleanCart(items: unknown) {
   return (Array.isArray(items) ? items : []).slice(0, LIMITS.lines).map((i: Row) => ({
@@ -725,11 +764,11 @@ async function touchCustomer(u: Row, lang?: string, extra: Row = {}) {
 }
 
 // Products that came back: tell everyone who asked, once.
-async function notifyWaiters(productId: number) {
+async function notifyWaiters(productId: number): Promise<number[]> {
   const rows = (await rpc('shop_take_waits', { p_id: productId })) as unknown as Row[];
-  if (!rows?.length) return 0;
+  if (!rows?.length) return [];
   const { data: p } = await db.from('products').select('*').eq('id', productId).maybeSingle();
-  if (!p) return 0;
+  if (!p) return [];
   for (const w of rows) {
     const l: Lang = w.lang === 'ru' ? 'ru' : 'uz';
     const T = tx(l);
@@ -745,7 +784,39 @@ async function notifyWaiters(productId: number) {
     if (!r.ok && unreachable(r)) await markBlocked(w.tg_user_id);
     await sleep(40);
   }
-  return rows.length;
+  return rows.map((w) => Number(w.tg_user_id));
+}
+
+// A favourite got cheaper than the buyer has seen it: tell them once per drop (news subscribers only).
+async function notifyPriceDrop(productId: number, skip: number[] = []) {
+  const rows = (await rpc('shop_take_price_drops', { p_id: productId })) as unknown as Row[];
+  if (!rows?.length) return 0;
+  const { data: p } = await db.from('products').select('*').eq('id', productId).maybeSingle();
+  if (!p) return 0;
+  let n = 0;
+  for (const w of rows) {
+    if (skip.includes(Number(w.tg_user_id))) continue;
+    const l: Lang = w.lang === 'ru' ? 'ru' : 'uz';
+    const T = tx(l);
+    const pct = Math.round((1 - p.price / Number(w.was)) * 100);
+    const text = `${T.priceDrop(h(pick(p, 'name', l)))}\n<s>${fmt(w.was)}</s> → <b>${fmt(p.price)} ${T.cur}</b>${pct >= 1 ? ` (−${pct}%)` : ''}\n\n${T.priceDropHint}`;
+    const reply_markup = { inline_keyboard: [[await appButton(T.openProduct, w.tg_user_id, `p_${p.id}`)], [{ text: T.unsub, callback_data: 'unsub' }]] };
+    const photo = photosFor(p, p.colors?.[0]?.hex)[0] || p.photos?.[0];
+    const r = photo && /^https:\/\//.test(photo)
+      ? await tg('sendPhoto', { chat_id: w.tg_user_id, photo, caption: text, parse_mode: 'HTML', reply_markup }, 2)
+      : await send(w.tg_user_id, text, { reply_markup }, 2);
+    if (r.ok) n++;
+    else if (unreachable(r)) await markBlocked(w.tg_user_id);
+    await sleep(40);
+  }
+  return n;
+}
+
+// After a restock, an edit or a cancelled order: back-in-stock requests first, then lower prices
+// (someone told it is back is not told about the price in a second message).
+async function productChanged(id: number) {
+  const told = await notifyWaiters(id);
+  await notifyPriceDrop(id, told);
 }
 
 // Carts left for remind_hours (and not older than 3 days) get one reminder per change of the cart.
@@ -842,10 +913,86 @@ async function runBroadcasts(budgetMs = 90000) {
   }
 }
 
+// ---------------------------------------------------------------- morning summary for the owners
+const variantName = (r: Row, l: Lang) => {
+  const [hex, size] = String(r.key).split('|');
+  const c = (r.colors ?? []).find((x: Row) => x.hex === hex);
+  return [c && pick(c, 'name', l), size].filter(Boolean).join(' ');
+};
+// Stock rows grouped by product: "• Sweater — Black M: 1, L: 2". Returns the lines and how many rows they show.
+function stockLines(rows: Row[], l: Lang, withQty: boolean, maxProducts = 8) {
+  const groups = new Map<number, { name: string; parts: string[] }>();
+  for (const r of rows ?? []) {
+    const g = groups.get(r.id) ?? { name: String(pick(r, 'name', l)), parts: [] as string[] };
+    const v = variantName(r, l);
+    g.parts.push(withQty ? (v ? `${v}: ${r.n}` : String(r.n)) : v);
+    groups.set(r.id, g);
+  }
+  const shown = [...groups.values()].slice(0, maxProducts);
+  return {
+    lines: shown.map((g) => {
+      const parts = g.parts.filter(Boolean);
+      return `• ${h(g.name)}${parts.length ? ` — ${h(parts.join(', '))}` : ''}`;
+    }),
+    count: shown.reduce((a, g) => a + g.parts.length, 0),
+  };
+}
+export function digestText(d: Row, l: Lang, day: string, low: number) {
+  const T = tx(l);
+  const out = [T.digestHead(day)];
+  if (d.orders) {
+    const live = Number(d.orders) - Number(d.canceled);
+    out.push(T.dOrders(d.orders, d.canceled));
+    out.push(`💰 ${T.dRevenue}: ${fmt(d.revenue)} ${T.cur}${live ? ` · ${T.dAvg} ${fmt(Math.round(d.revenue / live))}` : ''}`);
+    if (d.items) out.push(T.dItems(d.items));
+    if (d.top?.qty) out.push(T.dTop(h(pick(d.top, 'name', l)), d.top.qty));
+  } else out.push(T.dNoOrders);
+  if (d.customers) out.push(T.dCustomers(d.customers));
+  if (d.waiting) out.push('', T.dWaiting(d.waiting));
+  if (!d.low_n && !d.out_n) out.push('', T.dStockOk);
+  for (const [rows, total, head, withQty] of [[d.low, d.low_n, T.dLow(low), true], [d.out, d.out_n, T.dOut, false]] as const) {
+    if (!total) continue;
+    const s = stockLines(rows as Row[], l, withQty);
+    out.push('', head, ...s.lines);
+    if (Number(total) > s.count) out.push(T.dMore(Number(total) - s.count));
+  }
+  return out.join('\n');
+}
+// Yesterday (Tashkent) to the given chats. Returns how many got it.
+async function sendDigest(chatIds: number[], l: Lang, low: number) {
+  const today = Date.parse(`${deliveryClock().today}T00:00:00+05:00`);
+  const d = await rpc('shop_digest', {
+    p_since: new Date(today - 86400e3).toISOString(), p_until: new Date(today).toISOString(), p_low: low,
+  });
+  const day = dmy(new Date(today - 86400e3 + 5 * 3600e3).toISOString().slice(0, 10)).slice(0, 5);
+  const T = tx(l);
+  const text = digestText(d, l, day, low);
+  let n = 0;
+  for (const chat_id of chatIds) {
+    const buttons = [await appButton(T.dOrdersBtn, chat_id, 'adm')];
+    if (d.low_n || d.out_n) buttons.push(await appButton(T.dStockBtn, chat_id, 'adm_stock'));
+    const r = await send(chat_id, text, { reply_markup: { inline_keyboard: [buttons] } }, 2);
+    if (r.ok) n++;
+  }
+  return n;
+}
+// Once a day, at digest_hour or the first run after it. The database lets only one run claim the day.
+async function maybeDigest() {
+  const s = await getSettings();
+  const hour = Number(s.digest_hour) || 0;
+  const clock = deliveryClock();
+  if (!hour || clock.hour < hour || !ADMIN_IDS.length) return false;
+  const { data: claimed, error } = await db.rpc('shop_claim_digest', { p_day: clock.today });
+  if (error || !claimed) return false;
+  await sendDigest(ADMIN_IDS, s.admin_lang === 'ru' ? 'ru' : 'uz', Number(s.low_stock) || 2);
+  return true;
+}
+
 async function runCron() {
+  const digest = await maybeDigest().catch((e) => { console.error('digest', e); return false; });
   const reminded = await remindCarts();
   await runBroadcasts(90000);
-  return { reminded };
+  return { reminded, digest };
 }
 
 // ---------------------------------------------------------------- Excel export (a small .xlsx, no libraries)
@@ -1015,7 +1162,7 @@ async function changeStatus(id: number, from: string | null, to: string, courier
     const notice = await notifyBuyerStatus(o);
     if (notice) o = { ...o, status_notice: notice };
     if (o.status === 'canceled') {
-      for (const pid of new Set((o.items as Row[]).filter((i) => i.tracked).map((i) => Number(i.id)))) later(notifyWaiters(pid));
+      for (const pid of new Set((o.items as Row[]).filter((i) => i.tracked).map((i) => Number(i.id)))) later(productChanged(pid));
     }
   }
   return { order: o, changed: !!r.changed };
@@ -1147,6 +1294,14 @@ async function onAction(user: Row, age: number, b: Row) {
     const items = cleanCart(b.items);
     await touchCustomer(user, b.lang, { cart: items, cart_at: items.length ? new Date().toISOString() : null });
     return { ok: true };
+  }
+
+  // Favourites: kept to tell the buyer when one of them gets cheaper.
+  if (action === 'favs') {
+    const ids = cleanFavs(b.ids);
+    await touchCustomer(user, b.lang);
+    await rpc('shop_set_favs', { p_user: user.id, p_ids: ids });
+    return { ok: true, count: ids.length };
   }
 
   if (action === 'news') {
@@ -1307,7 +1462,7 @@ async function onAction(user: Row, age: number, b: Row) {
     }
     case 'admin.restock': {
       const r = await rpc('shop_restock', { p_id: Number(b.id), p_key: String(b.key ?? ''), p_amount: Math.floor(Number(b.amount)) });
-      later(notifyWaiters(Number(b.id)));
+      later(productChanged(Number(b.id)));
       return r;
     }
     case 'admin.save_product': {
@@ -1323,7 +1478,7 @@ async function onAction(user: Row, age: number, b: Row) {
         const moves = Object.keys(saved.stock).map((key) => ({ id: saved.id, key, before: Number(r.before?.[key] ?? 0), after: saved.stock[key] }));
         await sendStockAlerts(moves, [saved], await getSettings(), true);
       }
-      if (id) later(notifyWaiters(saved.id));
+      if (id) later(productChanged(saved.id));
       return { product: saved };
     }
     case 'admin.delete_product': {
@@ -1389,6 +1544,12 @@ async function onAction(user: Row, age: number, b: Row) {
         'document', ordersXlsx(os ?? [], l), name, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       if (!r.ok) throw new Fail('export_send');
       return { count: (os ?? []).length };
+    }
+    case 'admin.digest': {
+      const s = await getSettings();
+      const n = await sendDigest([user.id], b.lang === 'ru' ? 'ru' : 'uz', Number(s.low_stock) || 2);
+      if (!n) throw new Fail('digest_send');
+      return { ok: true };
     }
     case 'admin.marketing': {
       const [promos, news, subs, waits, carts] = await Promise.all([

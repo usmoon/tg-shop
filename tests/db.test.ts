@@ -273,3 +273,62 @@ Deno.test('the scheduler key is made once and kept', async () => {
   assertEquals((await one(db, `select value from public.shop_kv where key = 'cron_key'`)).value, k);
   assertEquals((await one(db, 'select data from public.shop_settings')).data.remind_hours, 3);
 });
+
+Deno.test('favourites: a lower price is told once, only while it can be bought, only to subscribers', async () => {
+  const db = await freshDb();
+  const p = await product(db, { price: 200000 });
+  const other = await product(db, { price: 50000 });
+  await db.query(`insert into public.customers (tg_user_id, lang, news) values (1, 'ru', true), (2, 'uz', false), (3, 'uz', true)`);
+  assertEquals(await rpc(db, 'shop_set_favs', 1, `{${p.id},${other.id}}`), 2);
+  assertEquals(await rpc(db, 'shop_set_favs', 2, `{${p.id}}`), 1);
+  assertEquals(await rpc(db, 'shop_set_favs', 3, `{${p.id}}`), 1);
+  assertEquals(await rpc(db, 'shop_set_favs', 1, `{${p.id}}`), 1, 'a removed favourite goes');
+  assertEquals(await rpc(db, 'shop_take_price_drops', p.id), [], 'same price: nothing');
+
+  const save = (fields: Record<string, unknown>) => rpc(db, 'shop_save_product', p.id, { ...p, ...fields }, p.stock);
+  await save({ price: 250000 });
+  assertEquals(await rpc(db, 'shop_take_price_drops', p.id), [], 'dearer than seen: nothing');
+  await save({ price: 180000, stock: { '#111111|M': 0, '#111111|L': 0 } });
+  assertEquals(await rpc(db, 'shop_take_price_drops', p.id), [], 'sold out: the drop waits');
+  await save({ price: 180000, stock: { '#111111|M': 0, '#111111|L': 0 } });
+  await db.query(`update public.products set stock = '{"#111111|M": 3, "#111111|L": 0}' where id = $1`, [p.id]);
+  const drops = await rpc(db, 'shop_take_price_drops', p.id);
+  assertEquals(drops.map((d: any) => [d.tg_user_id, d.was, d.lang]).sort(), [[1, 200000, 'ru'], [3, 200000, 'uz']], 'buyer 2 has no news');
+  assertEquals(await rpc(db, 'shop_take_price_drops', p.id), [], 'told once');
+  assertEquals((await one(db, 'select price from public.fav_watch where tg_user_id = 2')).price, 180000, 'remembered for all');
+  await rpc(db, 'shop_set_favs', 1, `{${p.id}}`);
+  assertEquals((await one(db, 'select price from public.fav_watch where tg_user_id = 1')).price, 180000, 'kept favourite keeps its price');
+});
+
+Deno.test('morning summary: one day of orders, waiting orders, stock running out; claimed once a day', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 3, '#111111|L': 1 } });
+  const q = await product(db, { name_ru: 'Брюки', stock: { '#111111|M': 0, '#111111|L': 5 } });
+  const a = await rpc(db, 'shop_place_order', order(1, [line(p, '#111111|M', 2)], { total: 200000 }));
+  const b = await rpc(db, 'shop_place_order', order(2, [line(q, '#111111|L', 1)], { total: 100000 }));
+  await rpc(db, 'shop_set_status', b.order.id, null, 'canceled', null);
+  await db.query(`insert into public.customers (tg_user_id) values (1), (2)`);
+  await rpc(db, 'shop_place_order', order(3, [line(q, '#111111|L', 1)]));
+  await db.query(`update public.orders set created_at = now() - interval '2 days' where tg_user_id = 3`);
+  const d = await rpc(db, 'shop_digest', new Date(Date.now() - 86400e3).toISOString(), new Date(Date.now() + 1000).toISOString(), 2);
+  assertEquals([d.orders, d.canceled, d.revenue, d.items, d.customers], [2, 1, 200000, 2, 2]);
+  assertEquals(d.top.qty, 2);
+  assertEquals(d.waiting, 2, 'new orders of any day');
+  assertEquals(d.low.map((x: any) => [x.id, x.key, x.n]), [[p.id, '#111111|L', 1], [p.id, '#111111|M', 1]]);
+  assertEquals(d.out.map((x: any) => [x.id, x.key]), [[q.id, '#111111|M']]);
+  assertEquals([d.low_n, d.out_n], [2, 1]);
+  assertEquals(await rpc(db, 'shop_claim_digest', '2026-12-22'), true);
+  assertEquals(await rpc(db, 'shop_claim_digest', '2026-12-22'), false, 'the same day once');
+  assertEquals(await rpc(db, 'shop_claim_digest', '2026-12-23'), true);
+  assertEquals(await rpc(db, 'shop_claim_digest', '2026-12-22'), false, 'never back');
+  assertEquals((await one(db, 'select data from public.shop_settings')).data.digest_hour, 9);
+});
+
+Deno.test('favourite and summary functions are closed to the public key', async () => {
+  const db = await freshDb();
+  await db.exec('set role anon');
+  await assertRejects(() => db.query('select * from public.fav_watch'), Error, 'permission denied');
+  await assertRejects(() => rpc(db, 'shop_set_favs', 1, '{1}'), Error, 'permission denied');
+  await assertRejects(() => rpc(db, 'shop_take_price_drops', 1), Error, 'permission denied');
+  await assertRejects(() => rpc(db, 'shop_claim_digest', '2026-12-22'), Error, 'permission denied');
+});

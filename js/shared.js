@@ -14,14 +14,17 @@ export const STATUSES = ['new', 'accepted', 'shipping', 'done', 'canceled'];
 export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
-  waits: 30, chart: 1500, news: 800, review: 1000,
+  waits: 30, chart: 1500, news: 800, review: 1000, favs: 100,
 };
 export const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
-  'pay_click', 'pay_payme', 'seller_info', 'remind_hours',
+  'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
+// Morning summary for the owners: the Tashkent hour it comes at (0 = off) and what counts as "running out".
+export const DIGEST_HOURS = [0, 8, 9, 10, 12];
+export const LOW_STOCK = [1, 2, 3, 5];
 
 // ---------- variants and stock ----------
 // A variant is colour × size; its key is "<hex>|<size>" (an empty part when the product has no colours or sizes).
@@ -176,6 +179,8 @@ export function cleanSettings(s) {
     else if (k === 'admin_lang') out[k] = s[k] === 'ru' ? 'ru' : 'uz';
     else if (k === 'pay_click' || k === 'pay_payme') out[k] = s[k] !== false;
     else if (k === 'remind_hours') out[k] = REMIND_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
+    else if (k === 'digest_hour') out[k] = DIGEST_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
+    else if (k === 'low_stock') out[k] = LOW_STOCK.includes(Number(s[k])) ? Number(s[k]) : 2;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
   return out;
@@ -296,4 +301,77 @@ export function cleanCart(items) {
     color: HEX.test(String(i?.color || '')) ? String(i.color).toLowerCase() : null,
     qty: Math.max(1, Math.min(LIMITS.qty, Math.floor(Number(i?.qty)) || 1)),
   })).filter((i) => i.id > 0);
+}
+
+// ---------- favourites kept on the server, to tell about a lower price ----------
+export function cleanFavs(ids) {
+  const out = (Array.isArray(ids) ? ids : []).map((n) => Math.floor(Number(n))).filter((n) => Number.isSafeInteger(n) && n > 0);
+  return [...new Set(out)].slice(0, LIMITS.favs);
+}
+
+// ---------- catalogue filters and sorting (storefront only) ----------
+export const SORTS = ['default', 'new', 'cheap', 'dear', 'sale'];
+export const emptyFilter = () => ({ sort: 'default', sizes: [], colors: [], min: 0, max: 0, inStock: false });
+export const filterCount = (f) =>
+  f.sizes.length + f.colors.length + (f.min ? 1 : 0) + (f.max ? 1 : 0) + (f.inStock ? 1 : 0) + (f.sort !== 'default' ? 1 : 0);
+
+// Letter sizes in their usual order, then numbers, then anything else.
+const LETTER_SIZES = ['XXS', 'XS', 'S', 'M', 'L', 'XL', 'XXL', '2XL', 'XXXL', '3XL', '4XL', '5XL'];
+export function compareSizes(a, b) {
+  const kind = (z) => (LETTER_SIZES.includes(String(z).toUpperCase()) ? 0 : /^\d+([.,]\d+)?$/.test(String(z)) ? 1 : 2);
+  const ka = kind(a);
+  const kb = kind(b);
+  if (ka !== kb) return ka - kb;
+  if (ka === 0) return LETTER_SIZES.indexOf(String(a).toUpperCase()) - LETTER_SIZES.indexOf(String(b).toUpperCase());
+  if (ka === 1) return parseFloat(String(a).replace(',', '.')) - parseFloat(String(b).replace(',', '.'));
+  return String(a).localeCompare(String(b));
+}
+
+// What there is to choose from among these products: sizes and colours that can be bought, and the price range.
+export function facets(ps) {
+  const sizes = new Set();
+  const colors = new Map();
+  let min = 0;
+  let max = 0;
+  for (const p of ps) {
+    if (p.price) {
+      min = min ? Math.min(min, p.price) : p.price;
+      max = Math.max(max, p.price);
+    }
+    if (!available(p)) continue;
+    const shades = colorsFor(p);
+    for (const c of shades) if (!colors.has(c.hex)) colors.set(c.hex, c);
+    for (const hex of shades.length ? shades.map((c) => c.hex) : [null]) for (const z of sizesFor(p, hex)) sizes.add(z);
+  }
+  return { sizes: [...sizes].sort(compareSizes), colors: [...colors.values()], min, max };
+}
+
+// A product passes the size and colour filter when one of the chosen variants can be bought.
+function hasVariant(p, sizes, colors) {
+  const hexes = p.colors?.length ? p.colors.map((c) => c.hex) : [null];
+  const zs = p.sizes?.length ? p.sizes : [null];
+  return hexes.some((hex) => (!colors.length || colors.includes(hex)) &&
+    zs.some((z) => (!sizes.length || sizes.includes(z)) && variantQty(p, hex, z) > 0));
+}
+
+export function applyFilter(ps, f) {
+  let [lo, hi] = [f.min || 0, f.max || 0];
+  if (lo && hi && lo > hi) [lo, hi] = [hi, lo];
+  const out = ps.filter((p) => {
+    if (lo && p.price < lo) return false;
+    if (hi && p.price > hi) return false;
+    if (f.sizes.length || f.colors.length) return hasVariant(p, f.sizes, f.colors);
+    return !f.inStock || available(p);
+  });
+  const off = (p) => (p.old_price > p.price ? 1 - p.price / p.old_price : 0);
+  const by = {
+    new: (a, b) => Number(!!b.is_new) - Number(!!a.is_new) || b.id - a.id,
+    cheap: (a, b) => a.price - b.price,
+    dear: (a, b) => b.price - a.price,
+    sale: (a, b) => off(b) - off(a),
+  }[f.sort];
+  // What can be bought comes first; otherwise the chosen order, otherwise the shop's own order.
+  return out.map((p, i) => [p, i])
+    .sort(([a, i], [b, j]) => Number(available(b)) - Number(available(a)) || (by ? by(a, b) : 0) || i - j)
+    .map(([p]) => p);
 }

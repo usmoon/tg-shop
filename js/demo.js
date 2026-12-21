@@ -191,7 +191,7 @@ function defaults() {
     pickup_address: 'Toshkent, Chilonzor tumani',
     card_number: '8600 0000 0000 0000', card_owner: 'DEMO',
     channel: '', contact: '', orders_chat: '', post_lang: 'uz', admin_lang: 'uz',
-    pay_click: true, pay_payme: true, seller_info: '', remind_hours: 3,
+    pay_click: true, pay_payme: true, seller_info: '', remind_hours: 3, digest_hour: 9, low_stock: 2,
   };
   return {
     categories, products, settings, orders: [], staff: [], seq: { product: 100, category: 100, order: 1000, broadcast: 0 },
@@ -212,6 +212,11 @@ function load() {
     Object.assign(db, { promos: clone(DEMO_PROMOS), waits: [], broadcasts: [], news: true, v3: true });
     db.settings.remind_hours ??= 3;
     db.seq.broadcast ??= 0;
+  }
+  if (db.settings && db.settings.digest_hour === undefined) {
+    // A demo saved before the morning summary.
+    db.settings.digest_hour = 9;
+    db.settings.low_stock = 2;
   }
   return db;
 }
@@ -432,6 +437,8 @@ export async function demoCall(action, b) {
       break;
     case 'admin.export':
       throw new Error('demo_export');
+    case 'admin.digest':
+      throw new Error('demo_digest');
     case 'my_orders':
       return { orders: clone(d.orders.filter((o) => o.tg_user_id === me.id)) };
     case 'admin.data':

@@ -591,3 +591,39 @@ body.sheet-open .toast { bottom: auto; top: calc(18px + env(safe-area-inset-top,
 .bc-sending { background: #2481cc1f; color: #1d6fb0; }
 .bc-done { background: #1f9b521f; color: #1a8547; }
 .bc-stopped { background: #8a857f1f; color: var(--hint); }
+
+/* ---------- catalogue filters ---------- */
+.ftools { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: -6px var(--pad) 12px; }
+.ftools > span { color: var(--hint); font-size: 14px; }
+.fbtn {
+  display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 14px; border-radius: 30px;
+  border: 1px solid var(--line); font-size: 14px; font-weight: 500;
+}
+.fbtn .ic { width: 18px; height: 18px; }
+.fbtn.on { border-color: var(--acc); }
+.fbtn b {
+  min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--acc); color: var(--acc-ink);
+  font-size: 12px; line-height: 20px; text-align: center;
+}
+.fpills { display: flex; flex-wrap: wrap; gap: 6px; margin: -4px var(--pad) 14px; }
+.chip.sm { display: inline-flex; align-items: center; gap: 2px; height: 32px; padding: 0 8px 0 12px; font-size: 13px; background: var(--pale); border-color: transparent; }
+.chip.sm .ic { width: 15px; height: 15px; margin-left: 3px; opacity: .6; }
+.chip .dot { margin-right: 7px; }
+.fsheet { padding-top: 12px; }
+.fs-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.fs-head h2 { font: normal 24px/1.2 var(--serif); letter-spacing: -.5px; }
+.fwrap { display: flex; flex-wrap: wrap; gap: 8px; }
+.fwrap .chip { height: 38px; padding: 0 14px; }
+.price-in { display: flex; align-items: center; gap: 10px; }
+.price-in .in { flex: 1; min-width: 0; height: 46px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--r); background: var(--field); }
+.price-in .in:focus { border-color: var(--acc); }
+.price-in span { color: var(--hint); }
+.fstock { margin-top: 16px; padding: 12px 0; border-top: 1px solid var(--line); }
+.fstock b { display: block; font-weight: 600; }
+.fstock small { display: block; margin-top: 2px; color: var(--hint); font-size: 12px; line-height: 1.35; }
+.fstock .switch:disabled { opacity: .55; cursor: default; }
+.fs-acts { display: grid; grid-template-columns: 1fr 1.6fr; gap: 10px; margin-top: 14px; }
+.fs-acts .primary, .fs-acts .secondary { margin: 0; }
+.fs-acts .secondary:disabled { opacity: .45; }
+.fav-note { margin: -6px var(--pad) 16px; color: var(--hint); font-size: 13px; }
+.chip.on .dot { box-shadow: 0 0 0 1.5px #fff, inset 0 0 0 1px #00000026; }

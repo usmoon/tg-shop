@@ -7,6 +7,7 @@ import { icon } from './icons.js';
 import {
   deliveryCost, variantQty, sizesFor, colorsFor, available, photosFor, SLOTS, deliveryClock, slotOpen,
   paymentsFor, normalizePhone, LIMITS, vkey, parseSizeChart, promoDiscount, cleanCode,
+  SORTS, emptyFilter, filterCount, facets, applyFilter, compareSizes, cleanFavs,
 } from './shared.js';
 import { installAdmin } from './admin.js';
 import { CONFIG } from './config.js';
@@ -21,7 +22,7 @@ const A = {}; // click actions (data-act)
 const UID = TG.user()?.id || 'guest';
 const KEY = {
   cart: `shop_cart_v2_${UID}`, favs: `shop_fav_v2_${UID}`, nonce: `shop_nonce_${UID}`, profile: `shop_profile_v2_${UID}`,
-  waits: `shop_waits_${UID}`,
+  waits: `shop_waits_${UID}`, favSync: `shop_fav_sync_${UID}`,
 };
 
 const S = {
@@ -29,6 +30,7 @@ const S = {
   loadErr: null,
   cat: null,
   q: '',
+  f: emptyFilter(), // catalogue filters and sorting
   cart: readJSON(KEY.cart, null) ?? readJSON('shop_cart_v1', []),
   favs: readJSON(KEY.favs, null) ?? readJSON('shop_fav_v1', []),
   stack: [{ name: 'home' }],
@@ -78,7 +80,7 @@ function errText(e) {
     promo: 'promoBad', promo_used: 'promoUsed', promo_min: 'promoMinErr', rated: 'rateAlready', bad_rating: 'rateAlready',
     in_stock: 'waitInStock', news_limit: 'newsLimit', news_busy: 'newsBusy', news_text: 'newsText', news_test: 'newsTestFail',
     promo_code: 'promoCodeErr', promo_value: 'promoValueErr', promo_exists: 'promoExists', export_send: 'exportFail',
-    demo_export: 'demoExport',
+    demo_export: 'demoExport', digest_send: 'digestFail', demo_digest: 'demoDigest',
   };
   if (m === 'auth') return TG.inTg ? t('sessionOld') : t('openInTg');
   if (known[m]) return t(known[m]);
@@ -103,7 +105,19 @@ function syncCart() {
   }, 1500);
 }
 const saveCart = () => { localStorage.setItem(KEY.cart, JSON.stringify(S.cart)); syncCart(); };
-const saveFavs = () => localStorage.setItem(KEY.favs, JSON.stringify(S.favs));
+// Favourites go to the server too, so the bot can say when one of them gets cheaper.
+let favTimer;
+function syncFavs() {
+  if (api.isDemo || !TG.user()) return;
+  const ids = cleanFavs(S.favs);
+  const sig = [...ids].sort((a, b) => a - b).join(',');
+  clearTimeout(favTimer);
+  if (sig === (localStorage.getItem(KEY.favSync) ?? '')) return;
+  favTimer = setTimeout(() => {
+    api.call('favs', { lang: lang(), ids }).then(() => localStorage.setItem(KEY.favSync, sig)).catch(() => {});
+  }, 1500);
+}
+const saveFavs = () => { localStorage.setItem(KEY.favs, JSON.stringify(S.favs)); syncFavs(); };
 // A new cart is a new order: forget the retry key of the previous attempt.
 const dropNonce = () => localStorage.removeItem(KEY.nonce);
 
@@ -228,13 +242,22 @@ const emptyBlock = (ic, title, hint = '', btn = '') =>
 const pageTitle = (s) => `<h1 class="page-title">${esc(s)}</h1>`;
 
 // ---------- catalogue ----------
-function filtered() {
+// The chosen chip and the search; the filters and the sorting come on top (applyFilter).
+function scope() {
   let ps = S.catalog.products;
   if (S.cat === 'sale') ps = ps.filter((p) => p.old_price > p.price);
   else if (S.cat) ps = ps.filter((p) => p.category_id === S.cat);
   const q = S.q.trim().toLowerCase();
   if (q) ps = ps.filter((p) => [p.name_uz, p.name_ru, p.desc_uz, p.desc_ru].join(' ').toLowerCase().includes(q));
-  return [...ps].sort((a, b) => Number(available(b)) - Number(available(a)));
+  return ps;
+}
+const filtered = () => applyFilter(scope(), S.f);
+function colorName(hex) {
+  for (const p of S.catalog?.products || []) {
+    const c = p.colors?.find((x) => x.hex === hex);
+    if (c && L(c, 'name')) return L(c, 'name');
+  }
+  return hex;
 }
 
 const heartBtn = (id) => {
@@ -266,15 +289,123 @@ function card(p) {
   </article>`;
 }
 
-function gridHTML() {
-  const ps = filtered();
-  if (!ps.length) {
-    return S.q || S.cat
-      ? emptyBlock(icon.search, t('nothing'), t('nothingHint'))
-      : emptyBlock(icon.bag, t('emptyShop'), t('emptyShopHint'));
-  }
-  return `<div class="grid">${ps.map(card).join('')}</div>`;
+// The chosen filters as small chips: a tap takes one away.
+function pillsHTML() {
+  const f = S.f;
+  const pills = [];
+  if (f.sort !== 'default') pills.push(['sort', '', t(`sort_${f.sort}`)]);
+  for (const z of f.sizes) pills.push(['size', z, z]);
+  for (const hex of f.colors) pills.push(['color', hex, colorName(hex)]);
+  if (f.min) pills.push(['min', '', t('priceFrom', fmt(f.min))]);
+  if (f.max) pills.push(['max', '', t('priceTo', fmt(f.max))]);
+  if (f.inStock) pills.push(['stock', '', t('inStockOnly')]);
+  if (!pills.length) return '';
+  return `<div class="fpills">${pills.map(([k, v, label]) =>
+    `<button class="chip sm" data-act="f-drop" data-k="${k}" data-v="${esc(v)}" aria-label="${esc(label)} · ${t('remove')}">${k === 'color' ? `<i class="dot" style="background:${esc(v)}"></i>` : ''}${esc(label)}${icon.x}</button>`).join('')}</div>`;
 }
+
+function gridHTML() {
+  if (!S.catalog.products.length) return emptyBlock(icon.bag, t('emptyShop'), t('emptyShopHint'));
+  const ps = filtered();
+  const n = filterCount(S.f);
+  const tools = `<div class="ftools"><span>${esc(t('models', ps.length))}</span>
+    <button class="fbtn${n ? ' on' : ''}" data-act="filter-open">${icon.sliders}${t('filters')}${n ? `<b>${n}</b>` : ''}</button></div>${pillsHTML()}`;
+  if (!ps.length) {
+    return tools + (n
+      ? emptyBlock(icon.search, t('nothing'), t('filterNoneHint'), `<button class="secondary" data-act="f-reset">${t('filterReset')}</button>`)
+      : emptyBlock(icon.search, t('nothing'), t('nothingHint')));
+  }
+  return `${tools}<div class="grid">${ps.map(card).join('')}</div>`;
+}
+function refreshGrid() {
+  const g = document.getElementById('grid');
+  if (g && cur().name === 'home') g.innerHTML = gridHTML();
+  if (S.sheet?.kind === 'filter') renderSheet();
+}
+
+// ---------- filters sheet ----------
+function filterSheetHTML() {
+  const base = scope();
+  const fc = facets(base);
+  const f = S.f;
+  const sizes = [...new Set([...fc.sizes, ...f.sizes])].sort(compareSizes);
+  const colors = [...fc.colors, ...f.colors.filter((h) => !fc.colors.some((c) => c.hex === h)).map((hex) => ({ hex, name_uz: colorName(hex), name_ru: colorName(hex) }))];
+  const n = applyFilter(base, f).length;
+  const byVariant = f.sizes.length > 0 || f.colors.length > 0;
+  const chip = (act, v, on, label, dot = '') =>
+    `<button class="chip${on ? ' on' : ''}" data-act="${act}" data-v="${esc(v)}" aria-pressed="${on}">${dot}${esc(label)}</button>`;
+  return `
+    <div class="fs-head"><h2>${t('filters')}</h2><button class="round sm" data-act="sheet-close" aria-label="${t('close')}">${icon.x}</button></div>
+    <div class="legend">${t('sortBy')}</div>
+    <div class="fwrap">${SORTS.map((k) => chip('f-sort', k, f.sort === k, t(`sort_${k}`))).join('')}</div>
+    ${sizes.length ? `<div class="legend">${t('size')}</div>
+      <div class="sizes">${sizes.map((z) => `<button class="size${f.sizes.includes(z) ? ' on' : ''}" data-act="f-size" data-v="${esc(z)}" aria-pressed="${f.sizes.includes(z)}">${esc(z)}</button>`).join('')}</div>` : ''}
+    ${colors.length > 1 || f.colors.length ? `<div class="legend">${t('color')}</div>
+      <div class="fwrap">${colors.map((c) => chip('f-color', c.hex, f.colors.includes(c.hex), L(c, 'name') || c.hex, `<i class="dot" style="background:${esc(c.hex)}"></i>`)).join('')}</div>` : ''}
+    <div class="legend">${t('priceRange')}</div>
+    <div class="price-in">
+      <input class="in" inputmode="numeric" enterkeyhint="done" data-fprice="min" value="${f.min ? fmt(f.min) : ''}" placeholder="${esc(t('priceFrom', fmt(fc.min)))}" aria-label="${t('priceMin')}">
+      <span aria-hidden="true">—</span>
+      <input class="in" inputmode="numeric" enterkeyhint="done" data-fprice="max" value="${f.max ? fmt(f.max) : ''}" placeholder="${esc(t('priceTo', fmt(fc.max)))}" aria-label="${t('priceMax')}">
+    </div>
+    <label class="tgl-row fstock"><span><b>${t('inStockOnly')}</b>${byVariant ? `<small>${t('inStockBySize')}</small>` : ''}</span>
+      <input type="checkbox" class="switch" data-act="f-stock"${f.inStock || byVariant ? ' checked' : ''}${byVariant ? ' disabled' : ''}></label>
+    <div class="fs-acts">
+      <button class="secondary" data-act="f-reset"${filterCount(f) ? '' : ' disabled'}>${t('filterReset')}</button>
+      <button class="primary" data-act="f-done">${n ? t('showN', n) : t('showNone')}</button>
+    </div>`;
+}
+function renderFilterSheet() {
+  const old = sheetEl.querySelector('.sheet');
+  const top = old?.scrollTop || 0;
+  sheetEl.innerHTML = `<div class="backdrop" data-act="sheet-close"></div>
+    <div class="sheet fsheet${S.sheet.fresh ? ' enter' : ''}" role="dialog" aria-modal="true" aria-label="${t('filters')}">${filterSheetHTML()}</div>`;
+  S.sheet.fresh = false;
+  sheetEl.hidden = false;
+  document.body.classList.add('sheet-open');
+  sheetEl.querySelector('.sheet').scrollTop = top;
+}
+function toggleIn(list, v) { return list.includes(v) ? list.filter((x) => x !== v) : [...list, v]; }
+A['filter-open'] = () => {
+  TG.haptic.tap();
+  S.sheet = { kind: 'filter', fresh: true };
+  renderSheet();
+  syncChrome();
+};
+A['f-sort'] = (d) => { S.f.sort = SORTS.includes(d.v) ? d.v : 'default'; TG.haptic.sel(); refreshGrid(); };
+A['f-size'] = (d) => { S.f.sizes = toggleIn(S.f.sizes, d.v); TG.haptic.sel(); refreshGrid(); };
+A['f-color'] = (d) => { S.f.colors = toggleIn(S.f.colors, d.v); TG.haptic.sel(); refreshGrid(); };
+A['f-stock'] = () => { S.f.inStock = !S.f.inStock; TG.haptic.sel(); refreshGrid(); };
+A['f-reset'] = () => { S.f = emptyFilter(); TG.haptic.sel(); refreshGrid(); };
+A['f-drop'] = (d) => {
+  const f = S.f;
+  if (d.k === 'sort') f.sort = 'default';
+  else if (d.k === 'size') f.sizes = f.sizes.filter((z) => z !== d.v);
+  else if (d.k === 'color') f.colors = f.colors.filter((h) => h !== d.v);
+  else if (d.k === 'min') f.min = 0;
+  else if (d.k === 'max') f.max = 0;
+  else if (d.k === 'stock') f.inStock = false;
+  TG.haptic.sel();
+  refreshGrid();
+};
+A['f-done'] = () => {
+  closeSheet();
+  const g = document.getElementById('grid');
+  if (g && g.getBoundingClientRect().top < 0) g.scrollIntoView({ behavior: 'smooth', block: 'start' });
+};
+// Prices are typed: the grid and the button follow without redrawing the sheet (the keyboard stays open).
+sheetEl.addEventListener('input', (e) => {
+  const k = e.target.dataset?.fprice;
+  if (k !== 'min' && k !== 'max') return;
+  S.f[k] = Math.min(999999999, Number(String(e.target.value).replace(/\D/g, '')) || 0);
+  const g = document.getElementById('grid');
+  if (g && cur().name === 'home') g.innerHTML = gridHTML();
+  const n = applyFilter(scope(), S.f).length;
+  const done = sheetEl.querySelector('[data-act="f-done"]');
+  if (done) done.textContent = n ? t('showN', n) : t('showNone');
+  const rs = sheetEl.querySelector('[data-act="f-reset"]');
+  if (rs) rs.disabled = !filterCount(S.f);
+});
 
 // The banner follows the chosen chip: that category (how many models, one of its photos),
 // the sale (the biggest discount) or, with "All", the collection and the newest photo.
@@ -378,7 +509,8 @@ V.favs = {
     if (!ps.length) {
       return pageTitle(t('favs')) + emptyBlock(icon.heart, t('favEmpty'), t('favEmptyHint'), `<button class="secondary" data-act="home">${t('catalog')}</button>`);
     }
-    return pageTitle(t('favs')) + `<div class="grid">${ps.map(card).join('')}</div>`;
+    const note = (TG.user() || api.isDemo) && S.news !== false ? `<p class="fav-note">📉 ${t('favDropHint')}</p>` : '';
+    return pageTitle(t('favs')) + note + `<div class="grid">${ps.map(card).join('')}</div>`;
   },
 };
 
@@ -487,6 +619,7 @@ function sheetHTML(p, descOpen, chartOpen) {
 }
 
 function renderSheet() {
+  if (S.sheet?.kind === 'filter') { renderFilterSheet(); return; }
   const p = prod(S.sheet?.id);
   if (!p) { closeSheet(); return; }
   const old = sheetEl.querySelector('.sheet');
@@ -1090,6 +1223,7 @@ document.addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && S.sheet) closeSheet();
   if (e.key === 'Enter' && e.target.dataset?.bind === 'promoIn') { e.preventDefault(); A['promo-apply'](); }
+  if (e.key === 'Enter' && e.target.dataset?.fprice) { e.preventDefault(); A['f-done'](); }
 });
 
 function setPath(obj, path, val) {
@@ -1166,6 +1300,9 @@ async function boot() {
     // Links from the team's Telegram messages: o_<id> opens the order, rs_<id> the stock of a product.
     if (S.admin && /^o_\d+$/.test(sp)) admin.openOrder(Number(sp.slice(2)));
     else if (S.admin && S.role === 'owner' && /^rs_\d+$/.test(sp)) admin.openStock(Number(sp.slice(3)));
+    // From the morning summary: the orders, or the stock that is running out.
+    else if (S.admin && S.role === 'owner' && sp === 'adm_stock') admin.openTab('stock', 'low');
+    else if (S.admin && sp === 'adm') admin.openTab('orders');
     else if (cur().name === 'profile') render();
   }).catch(() => { /* outside Telegram or not an admin */ });
 }

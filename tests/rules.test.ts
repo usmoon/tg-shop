@@ -286,3 +286,76 @@ Deno.test('both sides use the same limits and reminder choices', () => {
   assertEquals(web.REMIND_HOURS, (srv as Any).REMIND_HOURS);
   assertEquals(String(web.PROMO_RE), String((srv as Any).PROMO_RE));
 });
+
+Deno.test('summary settings and favourites are cleaned the same way on both sides', () => {
+  assertEquals(web.DIGEST_HOURS, (srv as Any).DIGEST_HOURS);
+  assertEquals(web.LOW_STOCK, (srv as Any).LOW_STOCK);
+  for (const [name, m] of sides) {
+    assertEquals([9, '10', 7, 'x'].map((h) => (m as Any).cleanSettings({ digest_hour: h }).digest_hour), [9, 10, 0, 0], name);
+    assertEquals([1, '5', 4, undefined].map((n) => (m as Any).cleanSettings({ low_stock: n }).low_stock), [1, 5, 2, 2], name);
+    assertEquals((m as Any).cleanFavs(['3', 3, 0, -1, 2.7, 'x', 5]), [3, 2, 5], name);
+    assertEquals((m as Any).cleanFavs(Array.from({ length: 150 }, (_, i) => i + 1)).length, 100, name);
+    assertEquals((m as Any).cleanFavs(null), [], name);
+  }
+});
+
+Deno.test('catalogue filters: sizes and colours that can be bought, price range, sorting', () => {
+  const jeans = {
+    id: 3, visible: true, in_stock: true, track_stock: true, price: 300000, old_price: 400000, is_new: false, sizes: ['30', '28', '32'],
+    colors: [{ hex: '#26324f', name_uz: 'Ko‘k', name_ru: 'Синий' }], photos: [], stock: { '#26324f|28': 1, '#26324f|30': 0, '#26324f|32': 4 },
+  };
+  const tee = {
+    id: 4, visible: true, in_stock: true, track_stock: false, price: 80000, is_new: true, sizes: ['XL', 'S'],
+    colors: [{ hex: '#111111', name_uz: 'Qora', name_ru: 'Чёрный' }], photos: [], stock: {},
+  };
+  const gone = { ...bag, id: 5, price: 20000, in_stock: false };
+  const ps = [shirt, bag, jeans, tee, gone];
+  const f = (over: Any = {}) => ({ ...web.emptyFilter(), ...over });
+  const ids = (list: Any[]) => list.map((p) => p.id);
+
+  const fc = web.facets(ps);
+  assertEquals(fc.sizes, ['S', 'M', 'XL', '28', '32'], 'letter sizes first, sold-out sizes left out');
+  assertEquals(fc.colors.map((c: Any) => c.hex), ['#111111', '#26324f'], 'white shirt is sold out');
+  assertEquals([fc.min, fc.max], [20000, 300000]);
+
+  assertEquals(ids(web.applyFilter(ps, f())), [1, 2, 3, 4, 5], 'shop order, sold out last');
+  assertEquals(ids(web.applyFilter(ps, f({ inStock: true }))), [1, 2, 3, 4]);
+  assertEquals(ids(web.applyFilter(ps, f({ sizes: ['M'] }))), [1], 'only the black shirt has M');
+  assertEquals(ids(web.applyFilter(ps, f({ sizes: ['30'] }))), [], '30 is sold out');
+  assertEquals(ids(web.applyFilter(ps, f({ colors: ['#eeeeee'] }))), [], 'white shirt has nothing left');
+  assertEquals(ids(web.applyFilter(ps, f({ colors: ['#111111'], sizes: ['L'] }))), [], 'black L is sold out');
+  assertEquals(ids(web.applyFilter(ps, f({ colors: ['#111111'] }))), [1, 4]);
+  assertEquals(ids(web.applyFilter(ps, f({ min: 60000, max: 150000 }))), [1, 4]);
+  assertEquals(ids(web.applyFilter(ps, f({ min: 150000, max: 60000 }))), [1, 4], 'a reversed range still works');
+  assertEquals(ids(web.applyFilter(ps, f({ sort: 'cheap' }))), [2, 4, 1, 3, 5]);
+  assertEquals(ids(web.applyFilter(ps, f({ sort: 'dear' }))), [3, 1, 4, 2, 5]);
+  assertEquals(ids(web.applyFilter(ps, f({ sort: 'new' })))[0], 4);
+  assertEquals(ids(web.applyFilter(ps, f({ sort: 'sale' })))[0], 3);
+  assertEquals(web.filterCount(f({ sort: 'cheap', sizes: ['M', 'L'], max: 5 })), 4);
+  assertEquals(['XL', '42', 'M', 'one', '36', 'S'].sort(web.compareSizes), ['S', 'M', 'XL', '36', '42', 'one']);
+});
+
+Deno.test('the morning summary text: orders, waiting orders, stock grouped by product', () => {
+  const d = {
+    orders: 3, canceled: 1, revenue: 760000, items: 4, customers: 2, waiting: 1,
+    top: { id: 1, name_uz: 'Sviter', name_ru: 'Свитер <b>', qty: 2 },
+    low: [
+      { id: 1, name_uz: 'Sviter', name_ru: 'Свитер', colors: [], key: '|M', n: 1 },
+      { id: 1, name_uz: 'Sviter', name_ru: 'Свитер', colors: [], key: '|L', n: 2 },
+      { id: 2, name_uz: 'Sumka', name_ru: 'Сумка', colors: [], key: '|', n: 1 },
+    ],
+    low_n: 3,
+    out: [{ id: 3, name_uz: 'Ko‘ylak', name_ru: 'Рубашка', colors: [{ hex: '#111111', name_uz: 'Qora', name_ru: 'Чёрный' }], key: '#111111|L', n: 0 }],
+    out_n: 5,
+  };
+  const ru = (srv as Any).digestText(d, 'ru', '21.12', 2);
+  assert(ru.startsWith('☀️ <b>Сводка за вчера · 21.12</b>'));
+  assert(ru.includes('🛍 Заказов: 3 (отменено: 1)'));
+  assert(ru.includes('💰 Выручка: 760 000 сум · средний чек 380 000'));
+  assert(ru.includes('🏆 Хит дня: Свитер &lt;b&gt; — 2 шт.'), 'names are escaped');
+  assert(ru.includes('⏳ Новых заказов ждут ответа: 1'));
+  assert(ru.includes('🟠 Заканчиваются (≤ 2 шт.):\n• Свитер — M: 1, L: 2\n• Сумка — 1'));
+  assert(ru.includes('🔴 Закончились:\n• Рубашка — Чёрный L\n…и ещё 4'));
+  const quiet = (srv as Any).digestText({ orders: 0, canceled: 0, revenue: 0, items: 0, customers: 0, waiting: 0, low_n: 0, out_n: 0 }, 'uz', '21.12', 2);
+  assertEquals(quiet, '☀️ <b>Kechagi hisobot · 21.12</b>\n🛍 Kecha buyurtma bo‘lmadi.\n\n✅ Qoldiqlar joyida');
+});
