@@ -6,7 +6,7 @@ import * as api from './api.js';
 import { icon } from './icons.js';
 import {
   deliveryCost, variantQty, sizesFor, colorsFor, available, photosFor, SLOTS, deliveryClock, slotOpen,
-  paymentsFor, normalizePhone, LIMITS,
+  paymentsFor, normalizePhone, LIMITS, vkey, parseSizeChart, promoDiscount, cleanCode,
 } from './shared.js';
 import { installAdmin } from './admin.js';
 import { CONFIG } from './config.js';
@@ -19,7 +19,10 @@ const A = {}; // click actions (data-act)
 
 // Cart, favourites and the pending order are kept per Telegram account on this device.
 const UID = TG.user()?.id || 'guest';
-const KEY = { cart: `shop_cart_v2_${UID}`, favs: `shop_fav_v2_${UID}`, nonce: `shop_nonce_${UID}`, profile: `shop_profile_v2_${UID}` };
+const KEY = {
+  cart: `shop_cart_v2_${UID}`, favs: `shop_fav_v2_${UID}`, nonce: `shop_nonce_${UID}`, profile: `shop_profile_v2_${UID}`,
+  waits: `shop_waits_${UID}`,
+};
 
 const S = {
   catalog: null,
@@ -40,6 +43,13 @@ const S = {
   geoErr: false,
   lastOrder: null,
   myOrders: null,
+  waits: readJSON(KEY.waits, []), // "<product id>:<variant key>" the buyer asked to be told about
+  promo: null, // the promo code checked in the checkout
+  promoIn: '',
+  promoBusy: false,
+  news: null, // news from the bot: on / off (null until known)
+  bt: null, // bought together: { product id: [ids] }
+  rate: {}, // rating drafts by order id: { n, text }
 };
 
 // ---------- helpers ----------
@@ -65,6 +75,10 @@ function errText(e) {
     name: 'needName', phone: 'needPhone', address: 'needAddress', slot: 'needSlot', limit: 'limitErr',
     courier: 'needCourier', closed: 'closedHint', no_channel: 'needChannel', demo_post: 'demoPost',
     bad_id: 'badId', is_owner: 'isOwnerErr', bad_amount: 'restockAmount',
+    promo: 'promoBad', promo_used: 'promoUsed', promo_min: 'promoMinErr', rated: 'rateAlready', bad_rating: 'rateAlready',
+    in_stock: 'waitInStock', news_limit: 'newsLimit', news_busy: 'newsBusy', news_text: 'newsText', news_test: 'newsTestFail',
+    promo_code: 'promoCodeErr', promo_value: 'promoValueErr', promo_exists: 'promoExists', export_send: 'exportFail',
+    demo_export: 'demoExport',
   };
   if (m === 'auth') return TG.inTg ? t('sessionOld') : t('openInTg');
   if (known[m]) return t(known[m]);
@@ -79,7 +93,16 @@ const discount = (p) => (p.old_price > p.price ? Math.round((1 - p.price / p.old
 const cover = (p) => photosFor(p, colorsFor(p)[0]?.hex ?? p.colors?.[0]?.hex)[0] || p.photos?.[0] || '';
 
 // ---------- cart & favourites ----------
-const saveCart = () => localStorage.setItem(KEY.cart, JSON.stringify(S.cart));
+// The cart also goes to the server (a moment after the last change), so the bot can remind about it.
+let cartTimer;
+function syncCart() {
+  if (api.isDemo || !TG.user()) return;
+  clearTimeout(cartTimer);
+  cartTimer = setTimeout(() => {
+    api.call('cart', { lang: lang(), items: S.cart.map(({ id, size, color, qty }) => ({ id, size, color, qty })) }).catch(() => {});
+  }, 1500);
+}
+const saveCart = () => { localStorage.setItem(KEY.cart, JSON.stringify(S.cart)); syncCart(); };
 const saveFavs = () => localStorage.setItem(KEY.favs, JSON.stringify(S.favs));
 // A new cart is a new order: forget the retry key of the previous attempt.
 const dropNonce = () => localStorage.removeItem(KEY.nonce);
@@ -365,20 +388,64 @@ function galleryIndex() {
   return g ? Math.round(g.scrollLeft / Math.max(1, g.clientWidth)) : 0;
 }
 
-function sheetHTML(p, descOpen) {
+// The size chart of the product's category, the selected size highlighted.
+function chartHTML(p, open) {
+  if (!p.sizes?.length) return '';
+  const cat = S.catalog.categories.find((c) => c.id === p.category_id);
+  const rows = parseSizeChart(cat?.size_chart, lang());
+  if (!rows) return '';
+  const [head, ...body] = rows;
+  return `<details class="desc chart"${open ? ' open' : ''}><summary>${t('sizeChart')}</summary>
+    <div class="tbl-wrap"><table><thead><tr>${head.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+    <tbody>${body.map((r) => `<tr${r[0] && r[0] === S.sel.size ? ' class="on"' : ''}>${r.map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+    <p class="muted sm">${t('sizeChartHint')}</p></details>`;
+}
+
+const waitMark = (p, size) => `${p.id}:${p.track_stock ? vkey(S.sel.color, size) : '|'}`;
+const waiting = (p, size) => S.waits.includes(waitMark(p, size));
+const waitChips = (p, sizes) => `<div class="sizes">${sizes.map((z) => {
+  const on = waiting(p, z);
+  return `<button class="size wait${on ? ' on' : ''}" data-act="wait" data-v="${esc(z)}" aria-pressed="${on}">${on ? icon.check : '🔔 '}${esc(z)}</button>`;
+}).join('')}</div>`;
+
+// "Bought together" (from real orders) and "similar" (same category, closest price) rails.
+function railsHTML(p) {
+  const miniCard = (x) => {
+    const src = cover(x);
+    return `<button class="mini" data-act="open" data-id="${x.id}">
+      <span class="mini-ph">${src ? `<img src="${esc(src)}" loading="lazy" alt="">` : icon.image}</span>
+      <span class="mini-name">${esc(L(x, 'name'))}</span><b>${money(x.price)}</b></button>`;
+  };
+  const rail = (title, ps) => (ps.length ? `<div class="rail-h">${t(title)}</div><div class="rail">${ps.map(miniCard).join('')}</div>` : '');
+  const together = (S.bt?.[p.id] || []).map(prod).filter((x) => x && x.id !== p.id && available(x)).slice(0, 6);
+  const similar = S.catalog.products
+    .filter((x) => x.id !== p.id && x.category_id === p.category_id && available(x) && !together.includes(x))
+    .sort((a, b) => Math.abs(a.price - p.price) - Math.abs(b.price - p.price)).slice(0, 6);
+  return rail('boughtWith', together) + rail('similar', similar);
+}
+
+function sheetHTML(p, descOpen, chartOpen) {
   const sel = S.sel;
   const photos = photosFor(p, sel.color);
   const shown = photos.length ? photos : [null];
   const off = discount(p);
   const col = colorOf(p, sel.color);
   const s = settings();
-  const colors = p.track_stock ? colorsFor(p) : p.colors || [];
+  const anyOk = available(p);
+  // Sold out: every colour stays selectable, so the buyer can ask for the one they want.
+  const colors = p.track_stock && anyOk ? colorsFor(p) : p.colors || [];
   const sizes = sizesFor(p, sel.color);
-  const ok = available(p) && (!p.colors?.length || colors.some((c) => c.hex === sel.color));
+  const ok = anyOk && (!p.colors?.length || colors.some((c) => c.hex === sel.color));
   const needSize = p.sizes?.length && !sel.size;
   const left = needSize ? null : variantQty(p, sel.color, sel.size);
+  const outSizes = p.sizes?.length && p.track_stock ? p.sizes.filter((z) => variantQty(p, sel.color, z) < 1) : [];
+  const waitBySize = !ok && p.track_stock && p.sizes?.length;
   let btn;
-  if (!ok) btn = `<button class="primary" disabled>${t('out')}</button>`;
+  if (!ok && !waitBySize) {
+    btn = waiting(p, null)
+      ? `<button class="primary dim" disabled>${icon.check}${t('waitOn')}</button>`
+      : `<button class="primary" data-act="wait" data-v="">🔔 ${t('waitBtn')}</button>`;
+  } else if (!ok) btn = `<button class="primary" disabled>${t('out')}</button>`;
   else if (sel.added) btn = `<button class="primary" data-act="sheet-cart">${t('goCart')} · ${cartCount()}</button>`;
   else if (needSize) btn = `<button class="primary dim" data-act="sheet-add">${t('chooseSize')}</button>`;
   else btn = `<button class="primary" data-act="sheet-add">${t('toCart')} · ${sel.size ? esc(sel.size) : money(p.price)}</button>`;
@@ -406,11 +473,17 @@ function sheetHTML(p, descOpen) {
       }).join('')}</div>` : ''}
     ${p.sizes?.length && ok ? `
       <div class="legend">${t('size')}</div>
-      <div class="sizes">${sizes.map((z) => `<button class="size${z === sel.size ? ' on' : ''}" data-act="size" data-v="${esc(z)}" aria-pressed="${z === sel.size}">${esc(z)}</button>`).join('')}</div>` : ''}
+      <div class="sizes">${sizes.map((z) => `<button class="size${z === sel.size ? ' on' : ''}" data-act="size" data-v="${esc(z)}" aria-pressed="${z === sel.size}">${esc(z)}</button>`).join('')}</div>
+      ${outSizes.length ? (sel.waitOpen
+        ? `<div class="legend">${t('waitPick')}</div>${waitChips(p, outSizes)}`
+        : `<button class="link-btn wait-link" data-act="wait-open">${t('noSize')}</button>`) : ''}` : ''}
+    ${waitBySize ? `<div class="legend">${t('waitPick')}</div>${waitChips(p, p.sizes)}` : ''}
     ${note ? `<div class="stock-note${left !== null && left <= 2 ? ' low' : ''}" aria-live="polite">${esc(note)}</div>` : ''}
     ${btn}
     ${facts.length ? `<div class="facts">${facts.join('<br>')}</div>` : ''}
-    ${L(p, 'desc') ? `<details class="desc"${descOpen ? ' open' : ''}><summary>${t('descr')}</summary><p>${esc(L(p, 'desc'))}</p></details>` : ''}`;
+    ${chartHTML(p, chartOpen)}
+    ${L(p, 'desc') ? `<details class="desc"${descOpen ? ' open' : ''}><summary>${t('descr')}</summary><p>${esc(L(p, 'desc'))}</p></details>` : ''}
+    ${railsHTML(p)}`;
 }
 
 function renderSheet() {
@@ -418,9 +491,10 @@ function renderSheet() {
   if (!p) { closeSheet(); return; }
   const old = sheetEl.querySelector('.sheet');
   const top = old?.scrollTop || 0;
-  const descOpen = old?.querySelector('.desc')?.open;
+  const descOpen = old?.querySelector('.desc:not(.chart)')?.open;
+  const chartOpen = old?.querySelector('.chart')?.open;
   sheetEl.innerHTML = `<div class="backdrop" data-act="sheet-close"></div>
-    <div class="sheet${S.sheet.fresh ? ' enter' : ''}" role="dialog" aria-modal="true" aria-label="${esc(L(p, 'name'))}">${sheetHTML(p, descOpen)}</div>`;
+    <div class="sheet${S.sheet.fresh ? ' enter' : ''}" role="dialog" aria-modal="true" aria-label="${esc(L(p, 'name'))}">${sheetHTML(p, descOpen, chartOpen)}</div>`;
   S.sheet.fresh = false;
   sheetEl.hidden = false;
   document.body.classList.add('sheet-open');
@@ -440,7 +514,10 @@ function openProduct(id) {
   const hex = (p.track_stock ? colorsFor(p) : p.colors || [])[0]?.hex ?? p.colors?.[0]?.hex ?? null;
   const sizes = sizesFor(p, hex);
   S.sel = { color: hex, size: sizes.length === 1 && p.sizes?.length ? sizes[0] : null, added: false, photo: 0 };
-  S.sheet = { id: p.id, fresh: true };
+  // From a rail inside the sheet: the next product starts at the top, without the slide-in.
+  const old = sheetEl.querySelector('.sheet');
+  if (old) { old.scrollTop = 0; old.querySelectorAll('details').forEach((d) => { d.open = false; }); }
+  S.sheet = { id: p.id, fresh: !S.sheet };
   renderSheet();
   syncChrome();
 }
@@ -463,12 +540,36 @@ A.color = (d) => {
   const p = prod(S.sheet.id);
   S.sel.color = d.hex;
   S.sel.added = false;
+  S.sel.waitOpen = false;
   S.sel.photo = 0;
   const sizes = sizesFor(p, d.hex);
   if (S.sel.size && !sizes.includes(S.sel.size)) S.sel.size = null;
   if (!S.sel.size && sizes.length === 1 && p.sizes?.length) S.sel.size = sizes[0];
   TG.haptic.sel();
   renderSheet();
+};
+A['wait-open'] = () => { S.sel.waitOpen = true; TG.haptic.sel(); renderSheet(); };
+// "Tell me when it is back": the bot writes once the variant can be bought again.
+A.wait = async (d) => {
+  const p = prod(S.sheet?.id);
+  if (!p) return;
+  const size = d.v || null;
+  const mark = waitMark(p, size);
+  if (S.waits.includes(mark)) { toast(t('waitOn')); return; }
+  if (!TG.user() && !api.isDemo) { TG.alertBox(t('openInTg')); return; }
+  await TG.ensureWriteAccess();
+  try {
+    await api.call('wait_stock', { id: p.id, key: mark.slice(String(p.id).length + 1), lang: lang() });
+    S.waits = [...S.waits, mark].slice(-100);
+    localStorage.setItem(KEY.waits, JSON.stringify(S.waits));
+    TG.haptic.ok();
+    toast(t('waitOk'));
+  } catch (e) {
+    TG.haptic.err();
+    toast(errText(e));
+    if (e.message === 'in_stock') S.catalog = await api.loadCatalog().catch(() => S.catalog);
+  }
+  if (S.sheet) renderSheet();
 };
 A.size = (d) => {
   S.sel.size = d.v;
@@ -602,14 +703,37 @@ const opt = (key, val, on, title, sub, extra = '') =>
     <div class="o-main"><div>${esc(title)}</div>${sub ? `<div class="o-sub">${esc(sub)}</div>` : ''}</div>
     <span class="o-check">${on ? icon.check : ''}</span></button>`;
 
+// The promo code discount for the current cart (0 while the sum is below the code's minimum).
+function promoNow(sub = subtotal()) {
+  const pr = S.promo;
+  if (!pr || sub < (Number(pr.min_total) || 0)) return 0;
+  return promoDiscount(pr, sub);
+}
+function totals() {
+  const sub = subtotal();
+  const disc = promoNow(sub);
+  const del = deliveryCost(settings(), S.form.delivery, sub - disc);
+  return { sub, disc, del, total: sub - disc + del };
+}
+function promoHTML(sub) {
+  const pr = S.promo;
+  if (pr) {
+    const short = sub < (Number(pr.min_total) || 0);
+    const what = pr.kind === 'percent' ? `−${pr.value}%` : `−${money(pr.value)}`;
+    return `<div class="promo-on${short ? ' short' : ''}">${icon.check}<span><b>${esc(pr.code)}</b> · ${what}${short ? `<br><small>${t('promoMin', money(pr.min_total))}</small>` : ''}</span>
+      <button class="link-btn" data-act="promo-off">${t('remove')}</button></div>`;
+  }
+  return `<div class="promo-row"><input class="in" data-bind="promoIn" value="${esc(S.promoIn)}" placeholder="${t('promoPh')}" autocapitalize="characters" autocomplete="off" maxlength="20" aria-label="${t('promo')}">
+    <button class="btn ghost" data-act="promo-apply"${S.promoBusy ? ' disabled' : ''}>${S.promoBusy ? '…' : t('apply')}</button></div>`;
+}
+
 V.checkout = {
   title: () => t('checkout'),
   html() {
     const f = S.form;
     const s = settings();
-    const sub = subtotal();
-    const del = deliveryCost(s, f.delivery, sub);
-    const courierPrice = deliveryCost(s, 'courier', sub);
+    const { sub, disc, del, total } = totals();
+    const courierPrice = deliveryCost(s, 'courier', sub - disc);
     const bad = S.bad || {};
     const clock = deliveryClock();
     const minDate = SLOTS.some((x) => slotOpen(clock.today, x, clock)) ? clock.today : clock.tomorrow;
@@ -657,18 +781,39 @@ V.checkout = {
       </div>
       <div class="sec-h">${t('yourOrder')}</div>
       <div class="sec"><div style="padding:12px 14px">
+        ${promoHTML(sub)}
         <div class="sum-row"><span>${t('goods')} · ${cartCount()}</span><span>${money(sub)}</span></div>
+        ${disc ? `<div class="sum-row disc"><span>${t('discount')} · ${esc(S.promo.code)}</span><span>−${money(disc)}</span></div>` : ''}
         <div class="sum-row"><span>${t('delivery')}</span><span>${del ? money(del) : t('free')}</span></div>
-        <div class="sum-row total"><span>${t('total')}</span><span>${money(sub + del)}</span></div>
+        <div class="sum-row total"><span>${t('total')}</span><span>${money(total)}</span></div>
       </div></div>
       <label class="consent${bad.consent ? ' bad' : ''}"><input type="checkbox" data-bind="form.consent"${f.consent ? ' checked' : ''}>
         <span>${t('consent')} · <button class="link-btn" data-act="terms">${t('terms')}</button></span></label>`;
   },
   main() {
-    const total = subtotal() + deliveryCost(settings(), S.form.delivery, subtotal());
-    return { text: `${t('order')} · ${money(total)}`, onClick: submitOrder, progress: S.sending };
+    return { text: `${t('order')} · ${money(totals().total)}`, onClick: submitOrder, progress: S.sending };
   },
 };
+
+A['promo-apply'] = async () => {
+  const code = cleanCode(S.promoIn);
+  if (!code) { toast(t('promoPh')); return; }
+  S.promoBusy = true;
+  render();
+  try {
+    const r = await api.call('promo', { code, subtotal: subtotal() });
+    S.promo = r.promo;
+    S.promoIn = '';
+    TG.haptic.ok();
+    toast(r.problem === 'promo_min' ? t('promoMin', money(r.promo.min_total)) : t('promoOk'));
+  } catch (e) {
+    TG.haptic.err();
+    toast(errText(e));
+  }
+  S.promoBusy = false;
+  if (cur().name === 'checkout') render();
+};
+A['promo-off'] = () => { S.promo = null; TG.haptic.sel(); render(); };
 
 A.setf = (d, el) => {
   if (el.disabled) return;
@@ -743,6 +888,7 @@ async function submitOrder() {
       customer: {
         name: f.name, phone, delivery: f.delivery, address: f.address, comment: f.comment, payment: f.payment,
         date: f.date, slot: f.slot, contact: f.contact, location: f.delivery === 'courier' ? f.location : null,
+        promo: promoNow() ? S.promo.code : '',
       },
     });
     S.lastOrder = { ...res, payment: f.payment, date: f.date, slot: f.slot };
@@ -751,6 +897,7 @@ async function submitOrder() {
     dropNonce();
     S.form.comment = '';
     S.form.location = null;
+    S.promo = null;
     S.myOrders = null;
     S.sending = false;
     TG.haptic.ok();
@@ -761,7 +908,12 @@ async function submitOrder() {
     S.sending = false;
     updateMain();
     TG.haptic.err();
-    if (e.message === 'unavailable' || e.message === 'stale') {
+    if (['promo', 'promo_used', 'promo_min'].includes(e.message)) {
+      S.promo = null;
+      dropNonce();
+      render();
+    } else if (e.message === 'unavailable' || e.message === 'stale') {
+      S.promo = null;
       dropNonce();
       S.catalog = await api.loadCatalog().catch(() => S.catalog);
       S.stack = [{ name: 'cart' }];
@@ -823,13 +975,26 @@ function orderCard(o) {
   const courier = o.status === 'shipping' && o.courier
     ? `<div class="courier-box"><div><small>${t('courierLbl')}</small><b>${esc(o.courier.name)}</b></div><a class="btn ghost" href="tel:${esc(o.courier.phone)}">${icon.phone}${esc(o.courier.phone)}</a></div>`
     : '';
+  const stars = (n) => `<span class="stars" aria-label="${n}/5">${'★'.repeat(n)}<i>${'★'.repeat(5 - n)}</i></span>`;
+  let rate = '';
+  if (o.status === 'done' && o.rating) {
+    rate = `<div class="rate-box">${stars(o.rating)}${o.rating_comment ? `<p>«${esc(o.rating_comment)}»</p>` : ''}</div>`;
+  } else if (o.status === 'done') {
+    const d = S.rate[o.id] || {};
+    rate = `<div class="rate-box"><small>${t('rateAsk')}</small>
+      <div class="star-row" role="radiogroup" aria-label="${t('rateAsk')}">${[1, 2, 3, 4, 5].map((n) =>
+        `<button class="${n <= (d.n || 0) ? 'on' : ''}" data-act="rate-star" data-id="${o.id}" data-v="${n}" role="radio" aria-checked="${n === d.n}" aria-label="${n}">★</button>`).join('')}</div>
+      ${d.n ? `<textarea rows="2" class="in" data-bind="rate.${o.id}.text" maxlength="1000" placeholder="${t('ratePh')}">${esc(d.text || '')}</textarea>
+        <button class="btn" data-act="rate-send" data-id="${o.id}"${d.busy ? ' disabled' : ''}>${t('rateSend')}</button>` : ''}</div>`;
+  }
   return `<div class="ocard">
       <div class="ocard-top"><b>${t('orderNo', o.id)}</b><span class="pill st-${o.status}">${t(`st_${o.status}`)}</span></div>
       <div class="ocard-items">${esc(dateStr(o.created_at))}${o.status !== 'canceled' ? ` · <span class="paid-tag${o.paid ? ' on' : ''}">${t(o.paid ? 'paid' : 'unpaid')}</span>` : ''}</div>
       <div class="ocard-lines">${items}</div>
       ${rows ? `<div class="ocard-meta">${rows}</div>` : ''}
       ${courier}
-      <div class="ocard-total">${money(o.total)}</div>
+      <div class="ocard-total">${o.discount ? `<small>${t('discount')} ${esc(o.promo_code || '')}: −${money(o.discount)}</small>` : ''}${money(o.total)}</div>
+      ${rate}
     </div>`;
 }
 
@@ -858,6 +1023,10 @@ V.profile = {
     if (contact) btns.push(`<button class="secondary" data-act="contact" data-v="${esc(contact)}">${icon.chat}${t('askQ')}</button>`);
     if (btns.length) h += `<div class="pf-actions">${btns.join('')}</div>`;
     if (!u && !api.isDemo) return h;
+    if (S.news !== null) {
+      h += `<div class="sec pf-news"><label class="tgl-row"><span><b>${t('newsLbl')}</b><small>${t('newsSub')}</small></span>
+        <input type="checkbox" class="switch" data-act="news"${S.news ? ' checked' : ''}></label></div>`;
+    }
     return `${h}<h2 class="sub-title">${t('myOrders')}</h2>${ordersHTML()}`;
   },
 };
@@ -868,6 +1037,47 @@ async function loadMyOrders() {
   if (cur().name === 'profile') render();
 }
 A['orders-reload'] = () => { S.myOrders = null; render(); loadMyOrders(); };
+A.news = async () => {
+  const on = !S.news;
+  S.news = on;
+  TG.haptic.sel();
+  render();
+  try {
+    if (on) await TG.ensureWriteAccess();
+    S.news = (await api.call('news', { on, lang: lang() })).news;
+  } catch (e) {
+    S.news = !on;
+    toast(errText(e));
+  }
+  render();
+};
+A['rate-star'] = (d) => {
+  const id = Number(d.id);
+  S.rate[id] = { ...(S.rate[id] || {}), n: Number(d.v) };
+  TG.haptic.sel();
+  render();
+};
+A['rate-send'] = async (d) => {
+  const id = Number(d.id);
+  const r = S.rate[id];
+  if (!r?.n || r.busy) return;
+  r.busy = true;
+  render();
+  try {
+    const res = await api.call('rate', { id, rating: r.n, comment: r.text || '' });
+    const o = Array.isArray(S.myOrders) && S.myOrders.find((x) => x.id === id);
+    if (o) Object.assign(o, res);
+    delete S.rate[id];
+    TG.haptic.ok();
+    toast(t('rateThanks'));
+  } catch (e) {
+    r.busy = false;
+    TG.haptic.err();
+    toast(errText(e));
+    if (e.message === 'rated') loadMyOrders();
+  }
+  render();
+};
 A.contact = (d) => TG.openLink(`https://t.me/${d.v}`);
 
 // ---------- events ----------
@@ -877,7 +1087,10 @@ document.addEventListener('click', (e) => {
   const fn = A[el.dataset.act];
   if (fn) { e.preventDefault(); fn(el.dataset, el); }
 });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.sheet) closeSheet(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && S.sheet) closeSheet();
+  if (e.key === 'Enter' && e.target.dataset?.bind === 'promoIn') { e.preventDefault(); A['promo-apply'](); }
+});
 
 function setPath(obj, path, val) {
   const keys = path.split('.');
@@ -937,16 +1150,19 @@ async function boot() {
   // Drop cart lines and favourites whose product no longer exists.
   S.cart = S.cart.filter((i) => prod(i.id));
   S.favs = S.favs.filter((id) => prod(id));
-  saveCart();
+  localStorage.setItem(KEY.cart, JSON.stringify(S.cart)); // not a change by the buyer: no sync
   saveFavs();
   localStorage.removeItem('shop_cart_v1');
   localStorage.removeItem('shop_fav_v1');
   render();
   const sp = TG.startParam();
   if (/^p_\d+$/.test(sp) && prod(sp.slice(2)) && S.stack.length === 1) openProduct(sp.slice(2));
-  api.call('me').then((r) => {
+  else if (sp === 'cart' && S.stack.length === 1) openTab('cart');
+  api.boughtTogether().then((bt) => { S.bt = bt; if (S.sheet) renderSheet(); }).catch(() => {});
+  api.call('me', { lang: lang() }).then((r) => {
     S.admin = !!r.admin;
     S.role = r.role || (r.admin ? 'owner' : null);
+    S.news = r.news ?? null;
     // Links from the team's Telegram messages: o_<id> opens the order, rs_<id> the stock of a product.
     if (S.admin && /^o_\d+$/.test(sp)) admin.openOrder(Number(sp.slice(2)));
     else if (S.admin && S.role === 'owner' && /^rs_\d+$/.test(sp)) admin.openStock(Number(sp.slice(3)));

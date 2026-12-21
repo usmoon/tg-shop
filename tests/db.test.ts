@@ -165,3 +165,111 @@ Deno.test('buyers cannot call the order functions with the public key', async ()
   await assertRejects(() => db.query('select * from public.orders'), Error, 'permission denied');
   await assertRejects(() => db.query('select * from public.staff'), Error, 'permission denied');
 });
+
+// ---------- v3 ----------
+const promo = (db: PGlite, fields: Record<string, unknown>) =>
+  db.query(
+    `insert into public.promos (code, kind, value, min_total, max_uses, once_per_user, until, active)
+     values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [fields.code ?? 'SALE10', fields.kind ?? 'percent', fields.value ?? 10, fields.min_total ?? 0, fields.max_uses ?? null,
+      fields.once_per_user ?? true, fields.until ?? null, fields.active ?? true],
+  );
+const usedOf = async (db: PGlite, code: string) => (await one(db, 'select used from public.promos where code = $1', [code])).used;
+
+Deno.test('promo code: the discount must match, counted once, once per buyer, cancel gives it back', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 50, '#111111|L': 50 } });
+  await promo(db, { code: 'SALE10', value: 10 });
+  const withCode = (uid: number, extra: Record<string, unknown> = {}) =>
+    order(uid, [line(p, '#111111|M')], { promo_code: 'SALE10', discount: 10000, total: 90000, ...extra });
+  await assertRejects(() => rpc(db, 'shop_place_order', withCode(1, { discount: 50000 })), Error, 'stale');
+  await assertRejects(() => rpc(db, 'shop_place_order', order(1, [line(p, '#111111|M')], { discount: 5000 })), Error, 'stale');
+  const a = await rpc(db, 'shop_place_order', withCode(1));
+  assertEquals([a.order.promo_code, a.order.discount], ['SALE10', 10000]);
+  assertEquals(await usedOf(db, 'SALE10'), 1);
+  await assertRejects(() => rpc(db, 'shop_place_order', withCode(1)), Error, 'promo_used');
+  await rpc(db, 'shop_set_status', a.order.id, 'new', 'canceled', null);
+  assertEquals(await usedOf(db, 'SALE10'), 0);
+  await rpc(db, 'shop_set_status', a.order.id, null, 'canceled', null); // twice: still counted back once
+  assertEquals(await usedOf(db, 'SALE10'), 0);
+  await rpc(db, 'shop_place_order', withCode(1)); // after the cancel the buyer may use it again
+  assertEquals(await usedOf(db, 'SALE10'), 1);
+});
+
+Deno.test('promo code: used up, expired, switched off, minimum sum; amount codes', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 50, '#111111|L': 50 } });
+  await promo(db, { code: 'ONE', max_uses: 1, once_per_user: false });
+  await promo(db, { code: 'OLD', until: '2020-01-01' });
+  await promo(db, { code: 'OFF', active: false });
+  await promo(db, { code: 'BIG', min_total: 500000 });
+  await promo(db, { code: 'MINUS', kind: 'amount', value: 30000 });
+  const req = (uid: number, code: string, discount: number) =>
+    order(uid, [line(p, '#111111|M')], { promo_code: code, discount, total: 100000 - discount });
+  await rpc(db, 'shop_place_order', req(1, 'ONE', 10000));
+  await assertRejects(() => rpc(db, 'shop_place_order', req(2, 'ONE', 10000)), Error, 'promo');
+  await assertRejects(() => rpc(db, 'shop_place_order', req(2, 'OLD', 10000)), Error, 'promo');
+  await assertRejects(() => rpc(db, 'shop_place_order', req(2, 'OFF', 10000)), Error, 'promo');
+  await assertRejects(() => rpc(db, 'shop_place_order', req(2, 'NOPE', 10000)), Error, 'promo');
+  await assertRejects(() => rpc(db, 'shop_place_order', req(2, 'BIG', 10000)), Error, 'promo_min');
+  const m = await rpc(db, 'shop_place_order', req(2, 'MINUS', 30000));
+  assertEquals(m.order.total, 70000);
+  const r = await rpc(db, 'shop_report', null);
+  assertEquals(r.discounts, 40000);
+});
+
+Deno.test('back-in-stock requests are taken once the variant can be bought again', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 0, '#111111|L': 0 } });
+  await db.query(`insert into public.stock_waits (product_id, vkey, tg_user_id, lang) values ($1, '#111111|M', 7, 'ru'), ($1, '#111111|L', 8, 'uz')`, [p.id]);
+  assertEquals(await rpc(db, 'shop_take_waits', p.id), []);
+  await rpc(db, 'shop_restock', p.id, '#111111|M', 3);
+  assertEquals(await rpc(db, 'shop_take_waits', p.id), [{ vkey: '#111111|M', tg_user_id: 7, lang: 'ru' }]);
+  assertEquals(await rpc(db, 'shop_take_waits', p.id), []); // sent once
+  assertEquals((await one(db, 'select count(*)::int as n from public.stock_waits')).n, 1);
+  // A product without stock counting follows its "in stock" switch.
+  const bag = await product(db, { sizes: [], colors: [], track_stock: false, in_stock: false, stock: {} });
+  await db.query(`insert into public.stock_waits (product_id, vkey, tg_user_id) values ($1, '|', 9)`, [bag.id]);
+  assertEquals(await rpc(db, 'shop_take_waits', bag.id), []);
+  await db.query('update public.products set in_stock = true where id = $1', [bag.id]);
+  assertEquals((await rpc(db, 'shop_take_waits', bag.id)).length, 1);
+});
+
+Deno.test('ratings in the report; bought together lists products from the same orders', async () => {
+  const db = await freshDb();
+  const a = await product(db, { stock: { '#111111|M': 50, '#111111|L': 50 } });
+  const b = await product(db, { name_ru: 'Брюки', stock: { '#111111|M': 50, '#111111|L': 50 } });
+  const c = await product(db, { name_ru: 'Кепка', stock: { '#111111|M': 50, '#111111|L': 50 } });
+  const o1 = await rpc(db, 'shop_place_order', order(1, [line(a, '#111111|M'), line(b, '#111111|M')]));
+  await rpc(db, 'shop_place_order', order(2, [line(a, '#111111|L'), line(b, '#111111|L'), line(c, '#111111|L')]));
+  const o3 = await rpc(db, 'shop_place_order', order(3, [line(a, '#111111|M'), line(c, '#111111|M')]));
+  await rpc(db, 'shop_set_status', o3.order.id, 'new', 'canceled', null); // cancelled orders do not count
+  const bt = await rpc(db, 'shop_bought_together');
+  assertEquals(bt[String(a.id)], [b.id, c.id]);
+  assertEquals(bt[String(c.id)], [a.id, b.id]);
+  await db.query(`update public.orders set rating = 5, rating_comment = 'Super', rated_at = now() where id = $1`, [o1.order.id]);
+  await db.query(`update public.orders set rating = 2, rated_at = now() - interval '1 hour' where id = $1`, [o3.order.id]);
+  const r = await rpc(db, 'shop_report', null);
+  assertEquals([r.rating_n, Number(r.rating_avg)], [2, 3.5]);
+  assertEquals(r.reviews[0].rating_comment, 'Super');
+  await assertRejects(() => db.query('update public.orders set rating = 6 where id = $1', [o1.order.id]), Error, 'check');
+});
+
+Deno.test('new tables are closed to the public key; bought together is open', async () => {
+  const db = await freshDb();
+  await db.exec('set role anon');
+  for (const t of ['promos', 'customers', 'stock_waits', 'broadcasts', 'shop_kv']) {
+    await assertRejects(() => db.query(`select * from public.${t}`), Error, 'permission denied');
+  }
+  await assertRejects(() => rpc(db, 'shop_take_waits', 1), Error, 'permission denied');
+  assertEquals(await rpc(db, 'shop_bought_together'), {});
+});
+
+Deno.test('the scheduler key is made once and kept', async () => {
+  const db = await freshDb();
+  const k = (await one(db, `select value from public.shop_kv where key = 'cron_key'`)).value;
+  assertEquals(k.length, 64);
+  await db.exec(schema);
+  assertEquals((await one(db, `select value from public.shop_kv where key = 'cron_key'`)).value, k);
+  assertEquals((await one(db, 'select data from public.shop_settings')).data.remind_hours, 3);
+});

@@ -12,12 +12,16 @@ const HTTPS = /^(https:\/\/|data:image\/)/;
 
 export const STATUSES = ['new', 'accepted', 'shipping', 'done', 'canceled'];
 export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
-export const LIMITS = { lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3 };
+export const LIMITS = {
+  lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
+  waits: 30, chart: 1500, news: 800, review: 1000,
+};
 export const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
-  'pay_click', 'pay_payme', 'seller_info',
+  'pay_click', 'pay_payme', 'seller_info', 'remind_hours',
 ];
+export const REMIND_HOURS = [0, 1, 3, 6, 24];
 
 // ---------- variants and stock ----------
 // A variant is colour × size; its key is "<hex>|<size>" (an empty part when the product has no colours or sizes).
@@ -148,7 +152,20 @@ export function cleanProduct(p) {
 }
 
 export function cleanCategory(c) {
-  return { name_uz: str(c.name_uz, 60), name_ru: str(c.name_ru, 60), visible: c.visible !== false };
+  const chart = String(c.size_chart ?? '').replace(/\r\n?/g, '\n').split('\n').map((r) => r.trim()).filter(Boolean)
+    .slice(0, 16).join('\n').slice(0, LIMITS.chart);
+  return { name_uz: str(c.name_uz, 60), name_ru: str(c.name_ru, 60), visible: c.visible !== false, size_chart: chart };
+}
+
+// A size chart: rows of cells split by "|" (or a tab or ";"); the first row is the header.
+// A cell written "uz text / ru text" shows the part for the language. Returns null without at least 2 rows.
+export function parseSizeChart(text, l) {
+  const rows = String(text || '').split('\n').map((r) => r.trim()).filter(Boolean).slice(0, 16)
+    .map((r) => r.split(/\s*[|\t;]\s*/).slice(0, 8).map((cell) => {
+      const parts = cell.split(' / ');
+      return (parts.length === 2 ? parts[l === 'ru' ? 1 : 0] : cell).trim();
+    }));
+  return rows.length >= 2 ? rows : null;
 }
 
 export function cleanSettings(s) {
@@ -158,6 +175,7 @@ export function cleanSettings(s) {
     else if (k === 'post_lang') out[k] = ['uz', 'ru', 'both'].includes(s[k]) ? s[k] : 'uz';
     else if (k === 'admin_lang') out[k] = s[k] === 'ru' ? 'ru' : 'uz';
     else if (k === 'pay_click' || k === 'pay_payme') out[k] = s[k] !== false;
+    else if (k === 'remind_hours') out[k] = REMIND_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
   return out;
@@ -174,10 +192,41 @@ export function paymentsFor(settings) {
     || (m === 'click' && settings.pay_click !== false) || (m === 'payme' && settings.pay_payme !== false));
 }
 
+// ---------- promo codes ----------
+export const PROMO_RE = /^[A-Z0-9_-]{3,20}$/;
+export const cleanCode = (v) => String(v ?? '').trim().toUpperCase().replace(/\s+/g, '').slice(0, 20);
+export function cleanPromo(p) {
+  const kind = p.kind === 'amount' ? 'amount' : 'percent';
+  const value = int(p.value);
+  return {
+    code: cleanCode(p.code),
+    kind,
+    value: kind === 'percent' ? Math.min(90, value) : Math.min(100000000, value),
+    min_total: int(p.min_total),
+    max_uses: int(p.max_uses) || null,
+    once_per_user: p.once_per_user !== false,
+    until: /^\d{4}-\d{2}-\d{2}$/.test(String(p.until || '')) ? String(p.until) : null,
+    active: p.active !== false,
+  };
+}
+// '' when the code works for this sum of goods, otherwise why not ('promo' or 'promo_min').
+export function promoProblem(promo, subtotal, clock = deliveryClock()) {
+  if (!promo || !promo.active) return 'promo';
+  if (promo.until && promo.until < clock.today) return 'promo';
+  if (promo.max_uses && promo.used >= promo.max_uses) return 'promo';
+  if (subtotal < (Number(promo.min_total) || 0)) return 'promo_min';
+  return '';
+}
+export function promoDiscount(promo, subtotal) {
+  if (!promo) return 0;
+  return promo.kind === 'amount' ? Math.min(Number(promo.value), subtotal) : Math.floor((subtotal * Number(promo.value)) / 100);
+}
+
 // ---------- the order ----------
 // Builds a priced order from the buyer's cart. Prices and stock always come from the catalogue, never
 // from the client. The database checks prices and takes the stock again in the same transaction.
-export function buildOrder(products, settings, body, clock = deliveryClock()) {
+// promo: the promo code row when the buyer entered a code (null when the code does not exist).
+export function buildOrder(products, settings, body, clock = deliveryClock(), promo = null) {
   const items = (Array.isArray(body.items) ? body.items : []);
   if (!items.length) throw new Error('empty');
   if (items.length > LIMITS.lines) throw new Error('limit');
@@ -222,12 +271,29 @@ export function buildOrder(products, settings, body, clock = deliveryClock()) {
   if (delivery === 'courier' && address.length < 3 && !location) throw new Error('address');
   if (!slotOpen(c.date, c.slot, clock)) throw new Error('slot');
   const subtotal = lines.reduce((a, l) => a + l.price * l.qty, 0);
-  const delivery_price = deliveryCost(settings, delivery, subtotal);
+  const code = cleanCode(c.promo);
+  if (code) {
+    const why = promoProblem(promo && promo.code === code ? promo : null, subtotal, clock);
+    if (why) throw new Error(why);
+  }
+  const discount = code ? promoDiscount(promo, subtotal) : 0;
+  const delivery_price = deliveryCost(settings, delivery, subtotal - discount);
   return {
     lang: body.lang === 'ru' ? 'ru' : 'uz',
     nonce: /^[\w-]{8,64}$/.test(String(body.nonce || '')) ? String(body.nonce) : null,
     customer_name, phone, delivery, address, comment: str(c.comment, 500), payment,
     delivery_date: c.date, delivery_slot: c.slot, contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
-    items: lines, subtotal, delivery_price, total: subtotal + delivery_price, status: 'new',
+    items: lines, subtotal, delivery_price, total: subtotal - discount + delivery_price, status: 'new',
+    promo_code: code || null, discount,
   };
+}
+
+// ---------- the cart kept on the server for reminders ----------
+export function cleanCart(items) {
+  return (Array.isArray(items) ? items : []).slice(0, LIMITS.lines).map((i) => ({
+    id: Math.floor(Number(i?.id)) || 0,
+    size: i?.size ? str(i.size, 12) : null,
+    color: HEX.test(String(i?.color || '')) ? String(i.color).toLowerCase() : null,
+    qty: Math.max(1, Math.min(LIMITS.qty, Math.floor(Number(i?.qty)) || 1)),
+  })).filter((i) => i.id > 0);
 }

@@ -5,7 +5,7 @@ import { t, lang, L, money, fmt } from './i18n.js';
 import * as TG from './tg.js';
 import * as api from './api.js';
 import { icon } from './icons.js';
-import { cleanCourier, totalStock, variantKeys, vkey, photosFor, LIMITS, STATUSES } from './shared.js';
+import { cleanCourier, totalStock, variantKeys, vkey, photosFor, LIMITS, STATUSES, parseSizeChart, REMIND_HOURS, cleanCode } from './shared.js';
 
 const QUICK_COLORS = [
   ['#1f1f22', 'Qora', 'Чёрный'], ['#f7f6f2', 'Oq', 'Белый'], ['#a7a9ac', 'Kulrang', 'Серый'],
@@ -19,6 +19,31 @@ const SIZE_PRESETS = [
   ['36–45', '36, 37, 38, 39, 40, 41, 42, 43, 44, 45'],
   ['28–36', '28, 29, 30, 31, 32, 33, 34, 36'],
 ];
+// Size chart templates: "uz / ru" in a cell shows the buyer's language.
+const CHART_PRESETS = [
+  ['chartTops', [
+    'O‘lcham / Размер | Ko‘krak, sm / Грудь, см | Bel, sm / Талия, см | Bo‘y, sm / Рост, см',
+    'XS | 82–86 | 66–70 | 160–168', 'S | 86–90 | 70–74 | 165–172', 'M | 90–96 | 74–80 | 170–178',
+    'L | 96–102 | 80–86 | 175–183', 'XL | 102–108 | 86–92 | 180–188', 'XXL | 108–114 | 92–98 | 185–193',
+  ]],
+  ['chartPants', [
+    'O‘lcham / Размер | Bel, sm / Талия, см | Son, sm / Бёдра, см | Uzunlik, sm / Длина, см',
+    '28 | 71–74 | 88–91 | 100', '29 | 74–76 | 91–93 | 101', '30 | 76–79 | 93–96 | 102', '31 | 79–81 | 96–98 | 103',
+    '32 | 81–84 | 98–101 | 104', '33 | 84–86 | 101–103 | 105', '34 | 86–89 | 103–106 | 106', '36 | 91–94 | 108–111 | 107',
+  ]],
+  ['chartShoes', [
+    'EU | RU | Oyoq uzunligi, sm / Длина стопы, см',
+    '36 | 35 | 23', '37 | 36 | 23.5', '38 | 37 | 24', '39 | 38 | 25', '40 | 39 | 25.5',
+    '41 | 40 | 26.5', '42 | 41 | 27', '43 | 42 | 27.5', '44 | 43 | 28.5', '45 | 44 | 29',
+  ]],
+];
+const chartTable = (text) => {
+  const rows = parseSizeChart(text, lang());
+  if (!rows) return '';
+  const e = (x) => String(x).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  return `<div class="tbl-wrap"><table><thead><tr>${rows[0].map((c) => `<th>${e(c)}</th>`).join('')}</tr></thead><tbody>${
+    rows.slice(1).map((r) => `<tr>${r.map((c) => `<td>${e(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+};
 const dmy = (d) => (d ? String(d).split('-').reverse().join('.') : '');
 const num = (v) => Math.max(0, Math.floor(Number(String(v ?? '').replace(/\D/g, '')) || 0));
 
@@ -28,14 +53,16 @@ export function installAdmin(ctx) {
     tab: 'orders', filter: 'new', q: '', data: null, orders: null, more: false, newCount: 0, err: null, listErr: null,
     cur: null, orderErr: null, stockFilter: 'all', stockQ: '', stockProduct: null, period: 'today', report: null,
     restockAmt: '', staff: { id: '', name: '' },
+    mkt: null, news: { text: '', product_id: '' }, newsBusy: false, exporting: false,
   };
+  S.pedit = null;
   S.edit = null;
   S.cedit = null;
   S.sedit = null;
   S.cour = null;
   S.saving = false;
 
-  const adminScreens = ['admin', 'adm_order', 'adm_courier', 'adm_product', 'adm_cat', 'adm_restock'];
+  const adminScreens = ['admin', 'adm_order', 'adm_courier', 'adm_product', 'adm_cat', 'adm_restock', 'adm_promo'];
   const onAdmin = () => adminScreens.includes(cur().name);
   const isOwner = () => S.role === 'owner';
   const fail = (e) => { TG.haptic.err(); TG.alertBox(errText(e)); };
@@ -76,7 +103,10 @@ export function installAdmin(ctx) {
   }
 
   // ---------- main admin screen with tabs ----------
-  const OWNER_TABS = [['orders', 'tOrders'], ['stock', 'tStock'], ['products', 'tProducts'], ['cats', 'tCats'], ['report', 'tReport'], ['settings', 'tSettings']];
+  const OWNER_TABS = [
+    ['orders', 'tOrders'], ['stock', 'tStock'], ['products', 'tProducts'], ['cats', 'tCats'], ['marketing', 'tMarketing'],
+    ['report', 'tReport'], ['settings', 'tSettings'],
+  ];
   const TAB_HTML = {};
 
   V.admin = {
@@ -95,6 +125,7 @@ export function installAdmin(ctx) {
       if (!S.adm.data) return null;
       if (S.adm.tab === 'products') return { text: t('addProduct'), onClick: () => editProduct(null) };
       if (S.adm.tab === 'cats') return { text: t('addCat'), onClick: () => editCat(null) };
+      if (S.adm.tab === 'marketing' && S.adm.mkt && !S.adm.mkt.error) return { text: t('promoNew'), onClick: () => editPromo(null) };
       if (S.adm.tab === 'settings') return { text: t('save'), onClick: saveSettings, progress: S.saving };
       return null;
     },
@@ -106,6 +137,7 @@ export function installAdmin(ctx) {
     S.adm.tab = d.v;
     if (d.v === 'settings') S.sedit = { ...S.adm.data.settings };
     if (d.v === 'report') loadReport();
+    if (d.v === 'marketing') loadMarketing();
     if (d.v === 'orders') refreshOrders();
     TG.haptic.sel();
     render(0);
@@ -254,10 +286,13 @@ export function installAdmin(ctx) {
         <div class="sec">${items}
           <div style="padding:10px 14px">
             <div class="sum-row"><span>${t('goods')}</span><span>${money(o.subtotal)}</span></div>
+            ${o.discount ? `<div class="sum-row disc"><span>${t('discount')} · ${esc(o.promo_code || '')}</span><span>−${money(o.discount)}</span></div>` : ''}
             <div class="sum-row"><span>${t('delivery')}</span><span>${o.delivery_price ? money(o.delivery_price) : t('free')}</span></div>
             <div class="sum-row total"><span>${t('total')}</span><span>${money(o.total)}</span></div>
           </div>
         </div>
+        ${o.rating ? `<div class="sec-h">${t('rating')}</div><div class="sec"><div class="rate-box adm">
+          <span class="stars">${'★'.repeat(o.rating)}<i>${'★'.repeat(5 - o.rating)}</i></span>${o.rating_comment ? `<p>«${esc(o.rating_comment)}»</p>` : ''}</div></div>` : ''}
         <div class="sec-h">${t('setStatus')}</div>
         ${canceled
           ? `<div class="sec"><div class="kv"><span>${t('closedHint')}</span></div></div>`
@@ -602,6 +637,16 @@ export function installAdmin(ctx) {
 
   // Inputs that change the shape of the editor redraw it once the value is final.
   A.bound = (path, el, e) => {
+    if (path === 'cedit.size_chart') {
+      const box = document.getElementById('chart-prev');
+      if (box) box.innerHTML = chartTable(S.cedit.size_chart);
+      return;
+    }
+    if (path === 'adm.news.text') {
+      const c = document.getElementById('news-count');
+      if (c) c.textContent = `${S.adm.news.text.length} / ${LIMITS.news}`;
+      return;
+    }
     if (path === 'adm.restockAmt') {
       const r = cur();
       const p = S.adm.data?.products.find((x) => x.id === r.id);
@@ -802,7 +847,7 @@ export function installAdmin(ctx) {
   };
 
   function editCat(c) {
-    S.cedit = c ? { ...c } : { name_uz: '', name_ru: '', visible: true };
+    S.cedit = c ? { size_chart: '', ...c } : { name_uz: '', name_ru: '', visible: true, size_chart: '' };
     go('adm_cat', { id: c?.id ?? null });
   }
   V.adm_cat = {
@@ -816,6 +861,14 @@ export function installAdmin(ctx) {
           ${field(t('nameRu'), 'cedit.name_ru', c.name_ru, 'maxlength="60"')}
           ${toggle(t('visible'), 'cedit.visible', c.visible)}
         </div>
+        <div class="sec-h">${t('sizeChart')}</div>
+        <div class="chips sub">${CHART_PRESETS.map(([k], i) => `<button class="chip" data-act="chart-preset" data-i="${i}">${t(k)}</button>`).join('')}${
+          c.size_chart ? `<button class="chip" data-act="chart-clear">${t('remove')}</button>` : ''}</div>
+        <div class="sec">
+          <label class="field"><textarea rows="7" class="mono-in" data-bind="cedit.size_chart" maxlength="${LIMITS.chart}" placeholder="${esc(t('chartPh'))}" aria-label="${t('sizeChart')}">${esc(c.size_chart || '')}</textarea></label>
+          <div id="chart-prev">${chartTable(c.size_chart)}</div>
+        </div>
+        <div class="sec-f">${t('chartHint')}</div>
         ${r.id ? `<div class="sec" style="margin-top:24px"><button class="opt-row-btn" style="color:var(--destr)" data-act="del-cat">${icon.trash}${t('del')}</button></div>` : ''}`;
     },
     main: () => ({ text: t('save'), onClick: saveCat, progress: S.saving }),
@@ -837,6 +890,13 @@ export function installAdmin(ctx) {
       back();
     } catch (e) { S.saving = false; ctx.updateMain(); fail(e); }
   }
+  A['chart-preset'] = async (d) => {
+    if (S.cedit.size_chart?.trim() && !(await TG.confirmBox(t('chartReplace')))) return;
+    S.cedit.size_chart = CHART_PRESETS[Number(d.i)][1].join('\n');
+    TG.haptic.sel();
+    render();
+  };
+  A['chart-clear'] = () => { S.cedit.size_chart = ''; render(); };
   A['del-cat'] = async () => {
     if (!(await TG.confirmBox(t('delCatConfirm')))) return;
     const id = cur().id;
@@ -876,6 +936,11 @@ export function installAdmin(ctx) {
       <div class="row-main"><div class="row-title">${esc(L(x, 'name'))}</div><div class="row-sub">${x.qty} ${lang() === 'ru' ? 'шт.' : 'dona'}</div></div>
       <div class="row-end"><b>${fmt(x.amount)}</b></div></div>`).join('');
     const bySt = STATUSES.filter((s) => r.by_status?.[s]).map((s) => `<span class="pill st-${s}">${t(`st_${s}`)} · ${r.by_status[s]}</span>`).join(' ');
+    const reviews = (r.reviews || []).map((x) => `<button class="row" data-act="adm-order" data-id="${x.id}">
+      <div class="row-main"><div class="row-title"><span class="stars">${'★'.repeat(x.rating)}<i>${'★'.repeat(5 - x.rating)}</i></span> · №${x.id} · ${esc(x.customer_name)}</div>
+      ${x.rating_comment ? `<div class="row-sub">«${esc(x.rating_comment)}»</div>` : ''}</div></button>`).join('');
+    const exportBtn = `<div class="sec" style="margin-top:20px"><button class="opt-row-btn" data-act="report-export"${S.adm.exporting ? ' disabled' : ''}>${icon.receipt}${S.adm.exporting ? t('exporting') : t('exportXlsx')}</button></div>
+      <div class="sec-f">${t('exportHint')}</div>`;
     return `${chips}
       <div class="tiles">
         ${tile(t('rRevenue'), money(r.revenue))}
@@ -884,12 +949,206 @@ export function installAdmin(ctx) {
         ${tile(t('rItems'), r.items)}
         ${tile(t('rPaid'), money(r.paid))}
         ${tile(t('rDelivered'), money(r.delivered))}
+        ${r.discounts ? tile(t('rDiscounts'), money(r.discounts)) : ''}
+        ${r.rating_n ? tile(t('rRating'), `★ ${Number(r.rating_avg).toFixed(1)}`, t('rRatingN', r.rating_n)) : ''}
       </div>
       <div class="sec-f">${t('rHint')}</div>
       ${bySt ? `<div class="st-pills">${bySt}</div>` : ''}
-      ${top ? `<div class="sec-h">${t('rTop')}</div><div class="sec">${top}</div>` : ''}`;
+      ${top ? `<div class="sec-h">${t('rTop')}</div><div class="sec">${top}</div>` : ''}
+      ${reviews ? `<div class="sec-h">${t('rReviews')}</div><div class="sec">${reviews}</div>` : ''}
+      ${exportBtn}`;
+  };
+  A['report-export'] = async () => {
+    if (S.adm.exporting) return;
+    S.adm.exporting = true;
+    render();
+    try {
+      await TG.ensureWriteAccess();
+      const r = await api.call('admin.export', { period: S.adm.period, lang: lang() });
+      TG.haptic.ok();
+      TG.alertBox(t('exportSent', r.count));
+    } catch (e) { fail(e); }
+    S.adm.exporting = false;
+    if (cur().name === 'admin') render();
   };
   A['report-period'] = (d) => { S.adm.period = d.v; TG.haptic.sel(); loadReport(); render(); };
+
+  // ---------- marketing: promo codes, cart reminders, news ----------
+  let mktSeq = 0;
+  async function loadMarketing() {
+    const seq = ++mktSeq;
+    try {
+      const r = await api.call('admin.marketing');
+      if (seq === mktSeq) S.adm.mkt = r;
+    } catch (e) {
+      if (seq === mktSeq) S.adm.mkt = { error: errText(e) };
+    }
+    if (cur().name === 'admin' && S.adm.tab === 'marketing') render();
+  }
+  const promoWhat = (p) => (p.kind === 'percent' ? `−${p.value}%` : `−${money(p.value)}`);
+  const promoSub = (p) => [
+    p.min_total ? t('promoFrom', money(p.min_total)) : '',
+    p.max_uses ? t('promoUsesOf', p.used, p.max_uses) : t('promoUses', p.used),
+    p.until ? t('promoUntil', dmy(p.until)) : '',
+    p.once_per_user ? t('promoOnce') : '',
+  ].filter(Boolean).join(' · ');
+  const promoDead = (p) => !p.active || (p.until && p.until < new Date(Date.now() + 5 * 3600e3).toISOString().slice(0, 10)) ||
+    (p.max_uses && p.used >= p.max_uses);
+
+  TAB_HTML.marketing = () => {
+    const m = S.adm.mkt;
+    if (!m) return spinner();
+    if (m.error) return emptyBlock(icon.x, t('err'), m.error, `<button class="btn" data-act="mkt-reload">${t('retry')}</button>`);
+    const st = S.adm.data.settings;
+    const promos = m.promos.length
+      ? m.promos.map((p) => `<button class="row" data-act="adm-promo" data-code="${esc(p.code)}">
+          <div class="row-main"><div class="row-title"><b>${esc(p.code)}</b> · ${promoWhat(p)}${promoDead(p) ? ` · <span class="muted">${t('promoOff')}</span>` : ''}</div>
+          <div class="row-sub">${esc(promoSub(p))}</div></div></button>`).join('')
+      : `<div class="kv"><span class="muted">${t('promoNone')}</span></div>`;
+    const hours = REMIND_HOURS.map((h) => `<button class="chip${(Number(st.remind_hours) || 0) === h ? ' on' : ''}" data-act="remind-set" data-v="${h}">${h ? t('hoursN', h) : t('off')}</button>`).join('');
+    const ps = S.adm.data.products.filter((p) => p.visible);
+    const n = S.adm.news;
+    const stName = { sending: t('newsSending'), done: t('newsDone'), stopped: t('newsStopped') };
+    const history = m.broadcasts.map((b) => `<div class="row" style="cursor:default">
+      <div class="row-main"><div class="row-title">${esc(dateStr(b.created_at))} · <span class="pill bc-${b.status}">${stName[b.status] || b.status}</span></div>
+      <div class="row-sub">${t('newsStats', b.sent, b.total, b.failed)} · ${esc(String(b.text).slice(0, 70))}${String(b.text).length > 70 ? '…' : ''}</div></div>
+      ${b.status === 'sending' ? `<button class="btn ghost sm" data-act="news-stop" data-id="${b.id}">${t('stop')}</button>` : ''}</div>`).join('');
+    return `
+      <div class="sec-h">${t('promos')}</div>
+      <div class="sec">${promos}</div>
+      <div class="sec-f">${t('promoHint')}</div>
+
+      <div class="sec-h">${t('remindTitle')}</div>
+      <div class="chips sub">${hours}</div>
+      <div class="sec-f">${t('remindHint', m.carts)}</div>
+
+      <div class="sec-h">${t('newsTitle')}</div>
+      <div class="sec">
+        <label class="field"><span>${t('newsTextLbl')}</span><textarea rows="4" data-bind="adm.news.text" maxlength="${LIMITS.news}" placeholder="${esc(t('newsPh'))}">${esc(n.text)}</textarea></label>
+        <div class="sec-f" id="news-count" style="margin:0 14px 6px;text-align:right">${n.text.length} / ${LIMITS.news}</div>
+        <label class="field"><span>${t('newsProduct')}</span><select class="in" data-bind="adm.news.product_id">
+          <option value="">${t('newsNoProduct')}</option>
+          ${ps.map((p) => `<option value="${p.id}"${String(n.product_id) === String(p.id) ? ' selected' : ''}>${esc(L(p, 'name'))} · ${fmt(p.price)}</option>`).join('')}
+        </select></label>
+        <div class="acts">
+          <button class="btn ghost" data-act="news-send" data-v="test"${S.adm.newsBusy ? ' disabled' : ''}>${icon.send}${t('newsTest')}</button>
+          <button class="btn" data-act="news-send" data-v="all"${S.adm.newsBusy || !m.subscribers ? ' disabled' : ''}>${t('newsAll', m.subscribers)}</button>
+        </div>
+      </div>
+      <div class="sec-f">${t('newsHint')}</div>
+      ${history ? `<div class="sec-h">${t('newsHistory')}</div><div class="sec">${history}</div>` : ''}
+      ${m.waits ? `<div class="sec-f" style="margin-top:18px">🔔 ${t('waitsN', m.waits)}</div>` : ''}`;
+  };
+  A['mkt-reload'] = () => { S.adm.mkt = null; render(); loadMarketing(); };
+  A['remind-set'] = async (d) => {
+    const h = Number(d.v);
+    try {
+      const { settings } = await api.call('admin.save_settings', { settings: { ...S.adm.data.settings, remind_hours: h } });
+      S.adm.data.settings = settings;
+      S.sedit = { ...settings };
+      TG.haptic.sel();
+      toast(t('saved'));
+      render();
+    } catch (e) { fail(e); }
+  };
+  A['news-send'] = async (d) => {
+    const n = S.adm.news;
+    const test = d.v === 'test';
+    if (n.text.trim().length < 2) { TG.haptic.err(); toast(t('newsText')); return; }
+    if (!test && !(await TG.confirmBox(t('newsConfirm', S.adm.mkt.subscribers)))) return;
+    S.adm.newsBusy = true;
+    render();
+    try {
+      if (test) await TG.ensureWriteAccess();
+      await api.call('admin.broadcast', { text: n.text.trim(), product_id: n.product_id ? Number(n.product_id) : null, test, lang: lang() });
+      TG.haptic.ok();
+      if (test) toast(t('newsTestSent'));
+      else {
+        toast(t('newsStarted'));
+        S.adm.news = { text: '', product_id: '' };
+        await loadMarketing();
+      }
+    } catch (e) { fail(e); }
+    S.adm.newsBusy = false;
+    if (cur().name === 'admin') render();
+  };
+  A['news-stop'] = async (d) => {
+    if (!(await TG.confirmBox(t('newsStopConfirm')))) return;
+    try {
+      await api.call('admin.broadcast_stop', { id: Number(d.id) });
+      await loadMarketing();
+    } catch (e) { fail(e); loadMarketing(); }
+  };
+
+  function editPromo(p) {
+    S.pedit = p
+      ? { ...p, value: String(p.value), min_total: p.min_total ? String(p.min_total) : '', max_uses: p.max_uses ? String(p.max_uses) : '', until: p.until || '' }
+      : { code: '', kind: 'percent', value: '10', min_total: '', max_uses: '', until: '', once_per_user: true, active: true };
+    go('adm_promo', { code: p?.code ?? null });
+  }
+  A['adm-promo'] = (d) => editPromo(S.adm.mkt.promos.find((p) => p.code === d.code));
+  V.adm_promo = {
+    title: (r) => (r.code ? r.code : t('promoNew')),
+    html(r) {
+      const p = S.pedit;
+      const kind = (v, label) => `<button class="opt${p.kind === v ? ' on' : ''}" data-act="promo-kind" data-v="${v}" role="radio" aria-checked="${p.kind === v}"><div class="o-main">${label}</div><span class="o-check">${p.kind === v ? icon.check : ''}</span></button>`;
+      return `<h1 class="page-title">${r.code ? esc(r.code) : t('promoNew')}</h1>
+        <div class="sec">
+          ${r.code ? `<div class="kv"><span>${t('promoCode')}</span><span><b>${esc(p.code)}</b></span></div>`
+            : field(t('promoCode'), 'pedit.code', p.code, `maxlength="20" autocapitalize="characters" autocomplete="off" placeholder="NEWYEAR"`)}
+        </div>
+        <div class="sec-f">${r.code ? t('promoUsedN', p.used || 0) : t('promoCodeHint')}</div>
+        <div class="sec-h">${t('discount')}</div>
+        <div class="sec" role="radiogroup">${kind('percent', t('promoPercent'))}${kind('amount', `${t('promoAmount')}, ${t('cur')}`)}</div>
+        <div class="sec" style="margin-top:12px">
+          ${field(p.kind === 'percent' ? t('promoValuePct') : `${t('promoValueSum')}, ${t('cur')}`, 'pedit.value', p.value, 'inputmode="numeric" maxlength="9"')}
+          ${field(`${t('promoMinLbl')}, ${t('cur')}`, 'pedit.min_total', p.min_total, 'inputmode="numeric" placeholder="0" maxlength="9"')}
+        </div>
+        <div class="sec-h">${t('promoLimits')}</div>
+        <div class="sec">
+          ${field(t('promoMaxUses'), 'pedit.max_uses', p.max_uses, `inputmode="numeric" placeholder="${esc(t('unlimited'))}" maxlength="6"`)}
+          <label class="field"><span>${t('promoUntilLbl')}</span><input class="in" type="date" data-bind="pedit.until" value="${esc(p.until)}"></label>
+          ${toggle(t('promoOnceLbl'), 'pedit.once_per_user', p.once_per_user)}
+          ${toggle(t('promoActive'), 'pedit.active', p.active)}
+        </div>
+        <div class="sec-f">${t('promoLimitsHint')}</div>
+        ${r.code ? `<div class="sec" style="margin-top:24px"><button class="opt-row-btn" style="color:var(--destr)" data-act="del-promo">${icon.trash}${t('del')}</button></div>` : ''}`;
+    },
+    main: () => ({ text: t('save'), onClick: savePromo, progress: S.saving }),
+  };
+  A['promo-kind'] = (d) => { S.pedit.kind = d.v; TG.haptic.sel(); render(); };
+  async function savePromo() {
+    if (S.saving) return;
+    const p = S.pedit;
+    const code = cleanCode(p.code);
+    if (!/^[A-Z0-9_-]{3,20}$/.test(code)) { TG.haptic.err(); toast(t('promoCodeErr')); return; }
+    const value = num(p.value);
+    if (!value || (p.kind === 'percent' && value > 90)) { TG.haptic.err(); toast(t('promoValueErr')); return; }
+    S.saving = true;
+    ctx.updateMain();
+    try {
+      const { promo } = await api.call('admin.save_promo', {
+        fresh: !cur().code,
+        promo: { ...p, code, value, min_total: num(p.min_total), max_uses: num(p.max_uses) || null, until: p.until || null },
+      });
+      const list = S.adm.mkt.promos;
+      const i = list.findIndex((x) => x.code === promo.code);
+      if (i >= 0) list[i] = promo; else list.unshift(promo);
+      S.saving = false;
+      TG.haptic.ok();
+      toast(t('saved'));
+      back();
+    } catch (e) { S.saving = false; ctx.updateMain(); fail(e); }
+  }
+  A['del-promo'] = async () => {
+    if (!(await TG.confirmBox(t('promoDelConfirm')))) return;
+    const code = cur().code;
+    try {
+      await api.call('admin.delete_promo', { code });
+      S.adm.mkt.promos = S.adm.mkt.promos.filter((p) => p.code !== code);
+      back();
+    } catch (e) { fail(e); }
+  };
 
   // ---------- settings ----------
   TAB_HTML.settings = () => {

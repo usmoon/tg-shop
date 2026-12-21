@@ -30,6 +30,16 @@ export async function loadCatalog() {
   return { categories, products, settings: settings[0]?.data || {} };
 }
 
+// Products often bought in the same order: { product id: [ids] } (public, computed by the database).
+export async function boughtTogether() {
+  if (isDemo) return demoCall('bought_together');
+  const r = await fetch(`${base()}/rest/v1/rpc/shop_bought_together`, {
+    method: 'POST', headers: { ...headers(), 'Content-Type': 'application/json' }, body: '{}',
+  });
+  if (!r.ok) throw new Error(`rest_${r.status}`);
+  return (await r.json()) || {};
+}
+
 export async function call(action, payload = {}) {
   if (isDemo) return demoCall(action, payload);
   const r = await fetch(`${base()}/functions/v1/${CONFIG.FUNCTION}`, {

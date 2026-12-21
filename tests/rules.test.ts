@@ -209,3 +209,80 @@ Deno.test('the team message has the time, map, contact way and payment', () => {
   }
   assert(srv.orderText({ ...o, status: 'new', paid: false, location: null, courier: null }, 'uz').includes('To‘lanmagan'));
 });
+
+// ---------- v3 ----------
+const promoRow = { code: 'SALE10', kind: 'percent', value: 10, min_total: 0, max_uses: null, used: 0, once_per_user: true, until: null, active: true };
+
+Deno.test('promo codes: same discount on both sides, free delivery counts the sum after the discount', () => {
+  // 2 shirts (200 000) + bag (50 000) = 250 000; −10% = 225 000; free delivery from 230 000 is not reached.
+  const s2 = { ...settings, free_from: 230000 };
+  const b = body({}, { promo: ' sale10 ' });
+  const [a, c] = sides.map(([, m]) => (m as Any).buildOrder([shirt, bag], s2, b, clock, promoRow));
+  assertEquals(a, c);
+  assertEquals([a.promo_code, a.discount, a.delivery_price, a.total], ['SALE10', 25000, 30000, 255000]);
+  const amount = { ...promoRow, code: 'MINUS', kind: 'amount', value: 300000 };
+  for (const [, m] of sides) {
+    const o = (m as Any).buildOrder([shirt, bag], settings, body({}, { promo: 'minus' }), clock, amount);
+    assertEquals([o.discount, o.total], [250000, 30000]); // never below zero for the goods
+    const plain = (m as Any).buildOrder([shirt, bag], settings, body(), clock, null);
+    assertEquals([plain.promo_code, plain.discount], [null, 0]);
+  }
+});
+
+Deno.test('promo codes: both sides refuse the same codes', () => {
+  const cases: [Any, string][] = [
+    [null, 'promo'],
+    [{ ...promoRow, code: 'OTHER' }, 'promo'],
+    [{ ...promoRow, active: false }, 'promo'],
+    [{ ...promoRow, until: '2026-12-21' }, 'promo'],
+    [{ ...promoRow, max_uses: 5, used: 5 }, 'promo'],
+    [{ ...promoRow, min_total: 300000 }, 'promo_min'],
+    [{ ...promoRow, until: '2026-12-22' }, 'ok'], // the last day still works
+  ];
+  for (const [row, want] of cases) {
+    for (const [name, m] of sides) {
+      assertEquals(code(() => (m as Any).buildOrder([shirt, bag], settings, body({}, { promo: 'SALE10' }), clock, row)), want, `${name} ${JSON.stringify(row)}`);
+    }
+  }
+});
+
+Deno.test('cleaning: promo codes, carts, categories with size charts, reminder hours', () => {
+  const raw = { code: ' new year-2027 ', kind: 'percent', value: '150', min_total: '200 000', max_uses: '0', until: 'soon', active: true };
+  const p = { name_uz: 'Futbolka', name_ru: 'Футболки', size_chart: '  O‘lcham / Размер | Ko‘krak / Грудь \r\n\r\n S | 90 \n M | 96 ' };
+  for (const [name, m] of sides) {
+    assertEquals((m as Any).cleanPromo(raw), {
+      code: 'NEWYEAR-2027', kind: 'percent', value: 90, min_total: 200000, max_uses: null, once_per_user: true, until: null, active: true,
+    }, name);
+    assertEquals((m as Any).cleanCart([{ id: '3', size: 'M', color: '#ABCDEF', qty: 500 }, { id: 0 }, { id: 4, color: 'red' }]),
+      [{ id: 3, size: 'M', color: '#abcdef', qty: 99 }, { id: 4, size: null, color: null, qty: 1 }], name);
+    assertEquals((m as Any).cleanCategory(p).size_chart, 'O‘lcham / Размер | Ko‘krak / Грудь\nS | 90\nM | 96', name);
+    assertEquals([3, 5, 'x', 24].map((h) => (m as Any).cleanSettings({ remind_hours: h }).remind_hours), [3, 0, 0, 24], name);
+  }
+  assertEquals(web.parseSizeChart(web.cleanCategory(p).size_chart, 'ru'), [['Размер', 'Грудь'], ['S', '90'], ['M', '96']]);
+  assertEquals(web.parseSizeChart('S | 90', 'uz'), null);
+});
+
+Deno.test('the Excel file is a valid .xlsx with the orders', async () => {
+  const { unzipSync, strFromU8 } = await import('npm:fflate@0.8.2');
+  const o = {
+    id: 1001, created_at: '2026-12-22T22:48:00Z', status: 'done', paid: true, customer_name: 'Ali <&> "Valiyev"', phone: '+998901234567',
+    tg_username: 'ali', tg_user_id: 5, delivery: 'courier', address: 'Tashkent', delivery_date: '2026-12-23', delivery_slot: '10:00 – 14:00',
+    payment: 'click', items: [{ name_uz: 'Ko‘ylak', name_ru: 'Рубашка', size: 'M', color: { name_uz: 'Qora', name_ru: 'Чёрный' }, qty: 2, price: 100000 }],
+    subtotal: 200000, discount: 20000, promo_code: 'SALE10', delivery_price: 0, total: 180000, courier: null, comment: '', rating: 5, rating_comment: 'Super',
+  };
+  const file = (srv as Any).ordersXlsx([o], 'ru');
+  const files = unzipSync(file);
+  assertEquals(Object.keys(files).sort(), ['[Content_Types].xml', '_rels/.rels', 'xl/_rels/workbook.xml.rels', 'xl/styles.xml', 'xl/workbook.xml', 'xl/worksheets/sheet1.xml']);
+  const sheet = strFromU8(files['xl/worksheets/sheet1.xml']);
+  assert(sheet.includes('<t xml:space="preserve">Ali &lt;&amp;&gt; &quot;Valiyev&quot;</t>'));
+  assert(sheet.includes('<t xml:space="preserve">23.12.2026 03:48</t>'), 'Tashkent time');
+  assert(sheet.includes('Рубашка (Чёрный, M) × 2'));
+  assert(sheet.includes('<c r="S2" s="2"><v>180000</v></c>'), 'the total is a number with a thousands separator');
+  assert(strFromU8(files['xl/workbook.xml']).includes('name="Заказы"'));
+});
+
+Deno.test('both sides use the same limits and reminder choices', () => {
+  assertEquals(web.LIMITS, (srv as Any).LIMITS);
+  assertEquals(web.REMIND_HOURS, (srv as Any).REMIND_HOURS);
+  assertEquals(String(web.PROMO_RE), String((srv as Any).PROMO_RE));
+});

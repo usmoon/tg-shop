@@ -1,5 +1,17 @@
 // Demo mode: drawn sample goods + a backend that lives in localStorage.
-import { cleanProduct, cleanCategory, cleanSettings, buildOrder, STATUSES, cleanCourier, variantKeys } from './shared.js';
+import {
+  cleanProduct, cleanCategory, cleanSettings, buildOrder, STATUSES, cleanCourier, variantKeys, variantQty,
+  cleanPromo, cleanCode, promoProblem, PROMO_RE, deliveryClock, LIMITS,
+} from './shared.js';
+
+const CHART_TOPS = 'O‘lcham / Размер | Ko‘krak, sm / Грудь, см | Bel, sm / Талия, см | Bo‘y, sm / Рост, см\nXS | 82–86 | 66–70 | 160–168\nS | 86–90 | 70–74 | 165–172\nM | 90–96 | 74–80 | 170–178\nL | 96–102 | 80–86 | 175–183\nXL | 102–108 | 86–92 | 180–188\nXXL | 108–114 | 92–98 | 185–193';
+const CHART_PANTS = 'O‘lcham / Размер | Bel, sm / Талия, см | Son, sm / Бёдра, см\n28 | 71–74 | 88–91\n30 | 76–79 | 93–96\n32 | 81–84 | 98–101\n34 | 86–89 | 103–106\n36 | 91–94 | 108–111';
+const CHART_SHOES = 'EU | RU | Oyoq uzunligi, sm / Длина стопы, см\n38 | 37 | 24\n39 | 38 | 25\n40 | 39 | 25.5\n41 | 40 | 26.5\n42 | 41 | 27\n43 | 42 | 27.5\n44 | 43 | 28.5';
+const DEMO_CHARTS = { 1: CHART_TOPS, 2: CHART_TOPS, 3: CHART_PANTS, 4: CHART_TOPS, 5: CHART_TOPS, 6: CHART_SHOES };
+const DEMO_PROMOS = [
+  { code: 'SALE10', kind: 'percent', value: 10, min_total: 0, max_uses: null, used: 0, once_per_user: false, until: null, active: true },
+  { code: 'WELCOME', kind: 'amount', value: 30000, min_total: 300000, max_uses: 100, used: 0, once_per_user: true, until: null, active: true },
+];
 
 // ---------- flat "product photo" illustrations ----------
 function mix(a, b, k) {
@@ -158,7 +170,7 @@ function defaults() {
   const categories = [
     ['Futbolkalar', 'Футболки'], ['Xudi va kurtkalar', 'Худи и куртки'], ['Shimlar', 'Брюки и джинсы'],
     ['Ko‘ylaklar', 'Рубашки'], ['Ayollar uchun', 'Для женщин'], ['Poyabzal', 'Обувь'], ['Aksessuarlar', 'Аксессуары'],
-  ].map(([name_uz, name_ru], i) => ({ id: i + 1, name_uz, name_ru, sort: i, visible: true }));
+  ].map(([name_uz, name_ru], i) => ({ id: i + 1, name_uz, name_ru, sort: i, visible: true, size_chart: DEMO_CHARTS[i + 1] || '' }));
   const products = SAMPLE.map(([cat, type, name_uz, name_ru, price, old_price, colors, sizes, is_new, desc_uz, desc_ru], i) => {
     const photos = colors.map((col) => garment(type, col.hex, BG[i % BG.length]));
     const p = {
@@ -179,9 +191,12 @@ function defaults() {
     pickup_address: 'Toshkent, Chilonzor tumani',
     card_number: '8600 0000 0000 0000', card_owner: 'DEMO',
     channel: '', contact: '', orders_chat: '', post_lang: 'uz', admin_lang: 'uz',
-    pay_click: true, pay_payme: true, seller_info: '',
+    pay_click: true, pay_payme: true, seller_info: '', remind_hours: 3,
   };
-  return { categories, products, settings, orders: [], staff: [], seq: { product: 100, category: 100, order: 1000 } };
+  return {
+    categories, products, settings, orders: [], staff: [], seq: { product: 100, category: 100, order: 1000, broadcast: 0 },
+    promos: clone(DEMO_PROMOS), waits: [], broadcasts: [], news: true, v3: true,
+  };
 }
 
 // ---------- localStorage "database" ----------
@@ -191,6 +206,13 @@ function load() {
   if (db) return db;
   try { db = JSON.parse(localStorage.getItem(KEY)); } catch { db = null; }
   if (!db?.products) db = defaults();
+  if (!db.v3) {
+    // A demo saved before v3: add the new parts, keep everything else.
+    db.categories.forEach((c) => { c.size_chart ??= DEMO_CHARTS[c.id] || ''; });
+    Object.assign(db, { promos: clone(DEMO_PROMOS), waits: [], broadcasts: [], news: true, v3: true });
+    db.settings.remind_hours ??= 3;
+    db.seq.broadcast ??= 0;
+  }
   return db;
 }
 function persist() {
@@ -227,10 +249,19 @@ function placeOrder(d, o, me) {
       moves.push({ p, key: it.key, before, after: before - it.qty });
     } else if (!p.in_stock) fail('unavailable');
   }
+  let pr = null;
+  if (o.promo_code) {
+    pr = (d.promos || []).find((x) => x.code === o.promo_code);
+    if (!pr || promoProblem(pr, o.subtotal) === 'promo') fail('promo');
+    if (pr.once_per_user && d.orders.some((x) => x.tg_user_id === me.id && x.promo_code === pr.code && x.status !== 'canceled')) fail('promo_used');
+    if (o.subtotal < pr.min_total) fail('promo_min');
+  } else if (o.discount) fail('stale');
   moves.forEach((m) => { m.p.stock[m.key] = m.after; m.p.version = (m.p.version || 0) + 1; });
+  if (pr) pr.used += 1;
   const order = {
     id: ++d.seq.order, created_at: new Date().toISOString(), tg_user_id: me.id, tg_username: 'demo', ...o,
     paid: false, paid_at: null, courier: null, admin_notice: 'sent', status_notice: 'sent', payment_notice: null, stock_returned: false,
+    rating: null, rating_comment: '', rated_at: null,
   };
   d.orders.unshift(order);
   return { order, stock: moves.map((m) => ({ id: m.p.id, key: m.key, before: m.before, after: m.after })), duplicate: false };
@@ -251,9 +282,37 @@ function setStatus(d, b) {
       const p = d.products.find((x) => x.id === it.id);
       if (it.tracked && p?.track_stock && it.key in p.stock) p.stock[it.key] += it.qty;
     }
+    const pr = o.promo_code && (d.promos || []).find((x) => x.code === o.promo_code);
+    if (pr) pr.used = Math.max(0, pr.used - 1);
     o.stock_returned = true;
+    takeWaits(d);
   }
   return { order: o, changed: true };
+}
+
+// Back-in-stock requests whose variant can be bought again are "sent" (dropped) in the demo.
+function takeWaits(d) {
+  d.waits = (d.waits || []).filter((w) => {
+    const p = d.products.find((x) => x.id === w.id);
+    if (!p) return false;
+    const [hex, size] = w.key.split('|');
+    return !(p.track_stock ? variantQty(p, hex || null, size || null) > 0 : p.in_stock);
+  });
+}
+
+function boughtTogether(d) {
+  const since = Date.now() - 180 * 86400000;
+  const pairs = {};
+  for (const o of d.orders) {
+    if (o.status === 'canceled' || Date.parse(o.created_at) < since) continue;
+    const ids = [...new Set(o.items.map((i) => i.id))];
+    for (const a of ids) for (const b of ids) if (a !== b) ((pairs[a] ||= {})[b] = (pairs[a][b] || 0) + 1);
+  }
+  const out = {};
+  for (const [a, m] of Object.entries(pairs)) {
+    out[a] = Object.entries(m).sort((x, y) => y[1] - x[1] || Number(x[0]) - Number(y[0])).slice(0, 6).map(([b]) => Number(b));
+  }
+  return out;
 }
 
 function report(d, period) {
@@ -271,7 +330,12 @@ function report(d, period) {
   }
   const by = {};
   os.forEach((o) => { by[o.status] = (by[o.status] || 0) + 1; });
+  const rated = os.filter((o) => o.rating).sort((a, b) => String(b.rated_at).localeCompare(String(a.rated_at)));
   return {
+    discounts: live.reduce((a, o) => a + (o.discount || 0), 0),
+    rating_n: rated.length,
+    rating_avg: rated.length ? Math.round((rated.reduce((a, o) => a + o.rating, 0) / rated.length) * 10) / 10 : null,
+    reviews: rated.slice(0, 10).map((o) => ({ id: o.id, customer_name: o.customer_name, rating: o.rating, rating_comment: o.rating_comment, rated_at: o.rated_at })),
     orders: os.length, canceled: os.length - live.length, revenue: sum(live), paid: sum(live.filter((o) => o.paid)),
     delivered: sum(live.filter((o) => o.status === 'done')), items: Object.values(top).reduce((a, x) => a + x.qty, 0),
     by_status: by, top: Object.values(top).sort((a, b) => b.qty - a.qty || b.amount - a.amount).slice(0, 5),
@@ -284,12 +348,90 @@ export async function demoCall(action, b) {
   const me = { id: 1, first_name: 'Demo' };
   switch (action) {
     case 'me':
-      return { admin: true, role: 'owner' };
+      return { admin: true, role: 'owner', news: d.news !== false };
     case 'order': {
-      const r = placeOrder(d, buildOrder(d.products, d.settings, b), me);
+      const code = cleanCode(b.customer?.promo);
+      const promo = code ? (d.promos || []).find((x) => x.code === code) || null : null;
+      const r = placeOrder(d, buildOrder(d.products, d.settings, b, deliveryClock(), promo), me);
       persist();
       return { id: r.order.id, total: r.order.total };
     }
+    case 'cart':
+      return { ok: true };
+    case 'news':
+      d.news = b.on === true;
+      persist();
+      return { news: d.news };
+    case 'bought_together':
+      return boughtTogether(d);
+    case 'wait_stock': {
+      const p = d.products.find((x) => x.id === Number(b.id));
+      if (!p || !p.visible) fail('unavailable');
+      const keys = p.track_stock ? variantKeys(p) : ['|'];
+      if (!keys.includes(b.key)) fail('stale');
+      const [hex, size] = String(b.key).split('|');
+      if (p.track_stock ? variantQty(p, hex || null, size || null) > 0 : p.in_stock) fail('in_stock');
+      if (d.waits.length >= LIMITS.waits) fail('limit');
+      if (!d.waits.some((w) => w.id === p.id && w.key === b.key)) d.waits.push({ id: p.id, key: b.key });
+      persist();
+      return { ok: true };
+    }
+    case 'promo': {
+      const code = cleanCode(b.code);
+      const pr = PROMO_RE.test(code) && (d.promos || []).find((x) => x.code === code);
+      const why = promoProblem(pr || null, Math.max(0, Number(b.subtotal) || 0));
+      if (!pr || why === 'promo') fail('promo');
+      if (pr.once_per_user && d.orders.some((x) => x.tg_user_id === me.id && x.promo_code === code && x.status !== 'canceled')) fail('promo_used');
+      return { promo: { code: pr.code, kind: pr.kind, value: pr.value, min_total: pr.min_total, active: true }, problem: why || null };
+    }
+    case 'rate': {
+      const o = orderBy(d, b.id);
+      const n = Math.floor(Number(b.rating));
+      if (!(n >= 1 && n <= 5)) fail('bad_rating');
+      if (o.tg_user_id !== me.id || o.status !== 'done' || o.rating) fail('rated');
+      Object.assign(o, { rating: n, rating_comment: String(b.comment || '').trim().slice(0, 1000), rated_at: new Date().toISOString() });
+      persist();
+      return { rating: o.rating, rating_comment: o.rating_comment };
+    }
+    case 'admin.marketing':
+      return clone({
+        promos: d.promos, broadcasts: d.broadcasts.slice(0, 10), subscribers: d.news ? 1 : 0, waits: d.waits.length,
+        carts: 0,
+      });
+    case 'admin.save_promo': {
+      const pr = cleanPromo(b.promo || {});
+      if (!PROMO_RE.test(pr.code)) fail('promo_code');
+      if (!pr.value) fail('promo_value');
+      const row = d.promos.find((x) => x.code === pr.code);
+      if (row && b.fresh) fail('promo_exists');
+      if (row) Object.assign(row, pr);
+      else d.promos.unshift({ ...pr, used: 0, created_at: new Date().toISOString() });
+      persist();
+      return { promo: clone(d.promos.find((x) => x.code === pr.code)) };
+    }
+    case 'admin.delete_promo':
+      d.promos = d.promos.filter((x) => x.code !== cleanCode(b.code));
+      persist();
+      return { ok: true };
+    case 'admin.broadcast': {
+      const text = String(b.text || '').trim().slice(0, LIMITS.news);
+      if (text.length < 2) fail('news_text');
+      if (b.test) return { test: true };
+      if (d.broadcasts.filter((x) => Date.parse(x.created_at) > Date.now() - 86400000).length >= 2) fail('news_limit');
+      const total = d.news ? 1 : 0;
+      const bc = {
+        id: ++d.seq.broadcast, text, product_id: b.product_id || null, created_at: new Date().toISOString(),
+        status: 'done', total, sent: total, failed: 0, finished_at: new Date().toISOString(),
+      };
+      d.broadcasts.unshift(bc);
+      persist();
+      return { broadcast: clone(bc) };
+    }
+    case 'admin.broadcast_stop':
+      fail('stale');
+      break;
+    case 'admin.export':
+      throw new Error('demo_export');
     case 'my_orders':
       return { orders: clone(d.orders.filter((o) => o.tg_user_id === me.id)) };
     case 'admin.data':
@@ -340,6 +482,7 @@ export async function demoCall(action, b) {
       if (!p?.track_stock || !(b.key in p.stock)) fail('stale');
       p.stock[b.key] += amount;
       p.version = (p.version || 0) + 1;
+      takeWaits(d);
       persist();
       return { qty: p.stock[b.key], before: p.stock[b.key] - amount, version: p.version };
     }
@@ -357,6 +500,7 @@ export async function demoCall(action, b) {
         row = { id: ++d.seq.product, sort: 0, version: 1, ...p };
         d.products.unshift(row);
       }
+      takeWaits(d);
       persist();
       return { product: clone(row) };
     }

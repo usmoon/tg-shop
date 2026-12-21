@@ -7,6 +7,8 @@
 //      Every call is checked with Telegram's initData signature. Owners are ADMIN_IDS; managers are
 //      added by an owner in the mini app (table staff) and may only work with orders.
 //   3. GET ?action=setup — registers the webhook, the menu button and the bot commands.
+//   4. POST {action: 'cron', key} every few minutes from the database scheduler (supabase/cron.sql):
+//      cart reminders and the news broadcast, a batch at a time.
 //
 // Secrets (Edge Functions → Secrets):
 //   TELEGRAM_BOT_TOKEN  token from @BotFather
@@ -14,7 +16,7 @@
 //   WEBAPP_URL          https address of the mini app (GitHub Pages)
 //   APP_LINK            optional, e.g. https://t.me/MyShopBot/shop — default https://t.me/<bot> (Main Mini App)
 // "Verify JWT" must be OFF for this function (Telegram does not send a JWT).
-// The database needs supabase/schema.sql (v2): stock, order functions and the staff table.
+// The database needs supabase/schema.sql (v3): stock, order functions, staff, promo codes, buyers, news.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
@@ -104,6 +106,27 @@ const TX = {
     stockEdit: '📦 Qoldiqlar o‘zgardi',
     left: (n: number) => (n === 0 ? '🔴 Tugadi' : `🟠 ${n} dona qoldi`),
     restock: 'To‘ldirish',
+    promo: 'Promokod',
+    rateAsk: 'Buyurtmani baholang — bu bizga yaxshiroq bo‘lishga yordam beradi:',
+    rated: (stars: string) => `Bahoingiz: ${stars}\nIstasangiz, fikringizni shu xabarga javob (reply) qilib yozing.`,
+    rateDone: 'Rahmat!',
+    rateAlready: 'Bu buyurtma allaqachon baholangan',
+    reviewThanks: 'Fikringiz uchun rahmat! 🙏',
+    teamRating: (id: number, stars: string, who: string) => `⭐ Buyurtma №${id} bahosi: ${stars}\n👤 ${who}`,
+    teamReview: (id: number, who: string) => `💬 Buyurtma №${id} bo‘yicha fikr · ${who}`,
+    backIn: (name: string) => `🔔 Yana sotuvda: <b>${name}</b>`,
+    backInHint: 'Tez tugashi mumkin — ulguring 👇',
+    openProduct: '🛍 Mahsulotni ochish',
+    cartRemind: (lines: string) => `🛒 Savatingizda mahsulotlar qoldi:\n${lines}\n\nBuyurtmani bir necha bosishda rasmiylashtirish mumkin.`,
+    openCart: '🛒 Savatni ochish',
+    unsub: '🔕 Yangiliklarni olmaslik',
+    unsubbed: 'Yangiliklar endi kelmaydi. Qayta yoqish: do‘kon → Profil.',
+    exportCaption: (n: number, period: string) => `📊 Buyurtmalar: ${n} ta · ${period}`,
+    periods: { today: 'bugun', '7d': '7 kun', '30d': '30 kun', all: 'butun davr' } as Record<string, string>,
+    yes: 'Ha', no: 'Yo‘q',
+    payShort: { cash: 'Naqd', card: 'Karta', click: 'Click', payme: 'Payme' } as Record<string, string>,
+    xHead: ['№', 'Sana', 'Holat', 'To‘langan', 'Xaridor', 'Telefon', 'Telegram', 'Olish usuli', 'Manzil', 'Yetkazish kuni', 'Vaqt',
+      'To‘lov', 'Mahsulotlar', 'Soni', 'Mahsulotlar summasi', 'Chegirma', 'Promokod', 'Yetkazib berish', 'Jami', 'Kuryer', 'Izoh', 'Baho', 'Fikr'],
   },
   ru: {
     cur: 'сум',
@@ -153,6 +176,27 @@ const TX = {
     stockEdit: '📦 Изменение остатков',
     left: (n: number) => (n === 0 ? '🔴 Закончился' : `🟠 Осталось ${n} шт.`),
     restock: 'Пополнить',
+    promo: 'Промокод',
+    rateAsk: 'Оцените, пожалуйста, заказ — это помогает нам становиться лучше:',
+    rated: (stars: string) => `Ваша оценка: ${stars}\nЕсли хотите, напишите пару слов ответом (reply) на это сообщение.`,
+    rateDone: 'Спасибо!',
+    rateAlready: 'Этот заказ уже оценён',
+    reviewThanks: 'Спасибо за отзыв! 🙏',
+    teamRating: (id: number, stars: string, who: string) => `⭐ Оценка заказа №${id}: ${stars}\n👤 ${who}`,
+    teamReview: (id: number, who: string) => `💬 Отзыв о заказе №${id} · ${who}`,
+    backIn: (name: string) => `🔔 Снова в наличии: <b>${name}</b>`,
+    backInHint: 'Может быстро закончиться — успейте заказать 👇',
+    openProduct: '🛍 Открыть товар',
+    cartRemind: (lines: string) => `🛒 В корзине остались товары:\n${lines}\n\nОформить заказ можно в пару касаний.`,
+    openCart: '🛒 Открыть корзину',
+    unsub: '🔕 Не получать новости',
+    unsubbed: 'Новости больше не придут. Включить снова: магазин → Профиль.',
+    exportCaption: (n: number, period: string) => `📊 Заказы: ${n} · ${period}`,
+    periods: { today: 'сегодня', '7d': '7 дней', '30d': '30 дней', all: 'всё время' } as Record<string, string>,
+    yes: 'Да', no: 'Нет',
+    payShort: { cash: 'Наличные', card: 'Карта', click: 'Click', payme: 'Payme' } as Record<string, string>,
+    xHead: ['№', 'Дата', 'Статус', 'Оплачен', 'Покупатель', 'Телефон', 'Telegram', 'Получение', 'Адрес', 'День доставки', 'Время',
+      'Оплата', 'Товары', 'Кол-во', 'Сумма товаров', 'Скидка', 'Промокод', 'Доставка', 'Итого', 'Курьер', 'Комментарий', 'Оценка', 'Отзыв'],
   },
 };
 const tx = (l?: string) => TX[l === 'ru' ? 'ru' : 'uz'];
@@ -160,12 +204,16 @@ const tx = (l?: string) => TX[l === 'ru' ? 'ru' : 'uz'];
 // ---------------------------------------------------------------- shared rules (same as js/shared.js)
 export const STATUSES = ['new', 'accepted', 'shipping', 'done', 'canceled'];
 export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
-export const LIMITS = { lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3 };
+export const LIMITS = {
+  lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
+  waits: 30, chart: 1500, news: 800, review: 1000,
+};
 const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
-  'pay_click', 'pay_payme', 'seller_info',
+  'pay_click', 'pay_payme', 'seller_info', 'remind_hours',
 ];
+export const REMIND_HOURS = [0, 1, 3, 6, 24];
 const str = (v: unknown, max: number) => String(v ?? '').trim().slice(0, max);
 const int = (v: unknown) => {
   const n = Math.round(Number(String(v ?? '').replace(/[^\d.-]/g, '')));
@@ -270,7 +318,11 @@ export function cleanProduct(p: Row) {
   }
   return out;
 }
-const cleanCategory = (c: Row) => ({ name_uz: str(c.name_uz, 60), name_ru: str(c.name_ru, 60), visible: c.visible !== false });
+export function cleanCategory(c: Row) {
+  const chart = String(c.size_chart ?? '').replace(/\r\n?/g, '\n').split('\n').map((r) => r.trim()).filter(Boolean)
+    .slice(0, 16).join('\n').slice(0, LIMITS.chart);
+  return { name_uz: str(c.name_uz, 60), name_ru: str(c.name_ru, 60), visible: c.visible !== false, size_chart: chart };
+}
 export function cleanSettings(s: Row) {
   const out: Row = {};
   for (const k of SETTINGS_KEYS) {
@@ -278,6 +330,7 @@ export function cleanSettings(s: Row) {
     else if (k === 'post_lang') out[k] = ['uz', 'ru', 'both'].includes(s[k]) ? s[k] : 'uz';
     else if (k === 'admin_lang') out[k] = s[k] === 'ru' ? 'ru' : 'uz';
     else if (k === 'pay_click' || k === 'pay_payme') out[k] = s[k] !== false;
+    else if (k === 'remind_hours') out[k] = REMIND_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
   return out;
@@ -293,7 +346,43 @@ export function paymentsFor(s: Row) {
     || (m === 'click' && s.pay_click !== false) || (m === 'payme' && s.pay_payme !== false));
 }
 
-export function buildOrder(products: Row[], settings: Row, body: Row, clock = deliveryClock()) {
+export const PROMO_RE = /^[A-Z0-9_-]{3,20}$/;
+export const cleanCode = (v: unknown) => String(v ?? '').trim().toUpperCase().replace(/\s+/g, '').slice(0, 20);
+export function cleanPromo(p: Row) {
+  const kind = p.kind === 'amount' ? 'amount' : 'percent';
+  const value = int(p.value);
+  return {
+    code: cleanCode(p.code),
+    kind,
+    value: kind === 'percent' ? Math.min(90, value) : Math.min(100000000, value),
+    min_total: int(p.min_total),
+    max_uses: int(p.max_uses) || null,
+    once_per_user: p.once_per_user !== false,
+    until: /^\d{4}-\d{2}-\d{2}$/.test(String(p.until || '')) ? String(p.until) : null,
+    active: p.active !== false,
+  };
+}
+export function promoProblem(promo: Row | null, subtotal: number, clock = deliveryClock()) {
+  if (!promo || !promo.active) return 'promo';
+  if (promo.until && promo.until < clock.today) return 'promo';
+  if (promo.max_uses && promo.used >= promo.max_uses) return 'promo';
+  if (subtotal < (Number(promo.min_total) || 0)) return 'promo_min';
+  return '';
+}
+export function promoDiscount(promo: Row | null, subtotal: number) {
+  if (!promo) return 0;
+  return promo.kind === 'amount' ? Math.min(Number(promo.value), subtotal) : Math.floor((subtotal * Number(promo.value)) / 100);
+}
+export function cleanCart(items: unknown) {
+  return (Array.isArray(items) ? items : []).slice(0, LIMITS.lines).map((i: Row) => ({
+    id: Math.floor(Number(i?.id)) || 0,
+    size: i?.size ? str(i.size, 12) : null,
+    color: HEX.test(String(i?.color || '')) ? String(i.color).toLowerCase() : null,
+    qty: Math.max(1, Math.min(LIMITS.qty, Math.floor(Number(i?.qty)) || 1)),
+  })).filter((i) => i.id > 0);
+}
+
+export function buildOrder(products: Row[], settings: Row, body: Row, clock = deliveryClock(), promo: Row | null = null) {
   const items = Array.isArray(body.items) ? body.items : [];
   if (!items.length) throw new Fail('empty');
   if (items.length > LIMITS.lines) throw new Fail('limit');
@@ -338,13 +427,20 @@ export function buildOrder(products: Row[], settings: Row, body: Row, clock = de
   if (delivery === 'courier' && address.length < 3 && !location) throw new Fail('address');
   if (!slotOpen(c.date, c.slot, clock)) throw new Fail('slot');
   const subtotal = lines.reduce((a, l) => a + l.price * l.qty, 0);
-  const delivery_price = deliveryCost(settings, delivery, subtotal);
+  const code = cleanCode(c.promo);
+  if (code) {
+    const why = promoProblem(promo && promo.code === code ? promo : null, subtotal, clock);
+    if (why) throw new Fail(why);
+  }
+  const discount = code ? promoDiscount(promo, subtotal) : 0;
+  const delivery_price = deliveryCost(settings, delivery, subtotal - discount);
   return {
     lang: body.lang === 'ru' ? 'ru' : 'uz',
     nonce: /^[\w-]{8,64}$/.test(String(body.nonce || '')) ? String(body.nonce) : null,
     customer_name, phone, delivery, address, comment: str(c.comment, 500), payment,
     delivery_date: c.date, delivery_slot: c.slot, contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
-    items: lines, subtotal, delivery_price, total: subtotal + delivery_price, status: 'new',
+    items: lines, subtotal, delivery_price, total: subtotal - discount + delivery_price, status: 'new',
+    promo_code: code || null, discount,
   };
 }
 
@@ -418,6 +514,29 @@ async function tg(method: string, body: Row, tries = 1): Promise<Row> {
 }
 const send = (chat_id: number | string, text: string, extra: Row = {}, tries = 1) =>
   tg('sendMessage', { chat_id, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...extra }, tries);
+// Sends a file (multipart): used for the Excel export.
+async function tgFile(method: string, fields: Row, field: string, bytes: Uint8Array<ArrayBuffer>, name: string, type: string): Promise<Row> {
+  const fd = new FormData();
+  for (const [k, v] of Object.entries(fields)) fd.append(k, typeof v === 'string' ? v : JSON.stringify(v));
+  fd.append(field, new Blob([bytes], { type }), name);
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, { method: 'POST', body: fd, signal: AbortSignal.timeout(30000) });
+    return await r.json().catch(() => ({ ok: false, error_code: r.status }));
+  } catch (e) {
+    return { ok: false, error_code: 0, description: String((e as Error)?.message ?? e) };
+  }
+}
+// The person blocked the bot or never started it: stop writing to them.
+const unreachable = (r: Row) => r.error_code === 403 || /chat not found|user is deactivated/i.test(String(r.description ?? ''));
+async function markBlocked(id: number) {
+  await db.from('customers').update({ blocked: true }).eq('tg_user_id', id);
+}
+// Work that may finish after the answer (Supabase keeps the function alive for it).
+function later(job: Promise<unknown>) {
+  const p = job.catch((e) => console.error('background', e));
+  (globalThis as Row).EdgeRuntime?.waitUntil?.(p);
+  return p;
+}
 const h = (s: unknown) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const fmt = (n: number) => Math.round(n || 0).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
 const isOwner = (id: number) => ADMIN_IDS.includes(Number(id));
@@ -460,7 +579,7 @@ async function teamTargets(s: Row): Promise<(number | string)[]> {
 }
 
 // Database functions raise short codes (unavailable, stale, closed…) — pass them to the mini app.
-const DB_CODES = ['unavailable', 'stale', 'too_many_open', 'closed', 'bad_status', 'not_found', 'bad_amount'];
+const DB_CODES = ['unavailable', 'stale', 'too_many_open', 'closed', 'bad_status', 'not_found', 'bad_amount', 'promo', 'promo_used', 'promo_min'];
 async function rpc(fn: string, args: Row): Promise<Row> {
   const { data, error } = await db.rpc(fn, args);
   if (error) {
@@ -501,6 +620,7 @@ export function orderText(o: Row, l: Lang, fresh = false) {
     ...items,
     '',
     `${T.goods}: ${fmt(o.subtotal)}`,
+    o.discount ? `${T.promo} ${h(o.promo_code)}: −${fmt(o.discount)}` : '',
     `${T.delivery}: ${o.delivery_price ? fmt(o.delivery_price) : T.free}`,
     `<b>${T.total}: ${fmt(o.total)} ${T.cur}</b>`,
     '',
@@ -551,13 +671,288 @@ function buyerStatusText(o: Row) {
   if (o.status === 'shipping' && o.courier) text += T.buyerCourier(h(o.courier.name), h(o.courier.phone));
   return text;
 }
+const stars = (n: number) => '★'.repeat(n) + '☆'.repeat(5 - n);
+const rateKeyboard = (o: Row) => ({ inline_keyboard: [[1, 2, 3, 4, 5].map((n) => ({ text: `${n} ⭐`, callback_data: `rate:${o.id}:${n}` }))] });
 async function notifyBuyerStatus(o: Row) {
   if (o.status === 'new') return null;
-  const r = await send(o.tg_user_id, buyerStatusText(o), {}, 3);
+  const ask = o.status === 'done' && !o.rating;
+  const text = buyerStatusText(o) + (ask ? `\n\n${tx(o.lang).rateAsk}` : '');
+  const r = await send(o.tg_user_id, text, ask ? { reply_markup: rateKeyboard(o) } : {}, 3);
   const status_notice = r.ok ? 'sent' : 'failed';
-  await db.from('orders').update({ status_notice }).eq('id', o.id).eq('status', o.status);
+  const patch: Row = { status_notice };
+  if (ask && r.ok) patch.rating_msg = { chat_id: o.tg_user_id, message_id: r.result.message_id };
+  await db.from('orders').update(patch).eq('id', o.id).eq('status', o.status);
   return status_notice;
 }
+
+// ---------------------------------------------------------------- ratings and reviews
+const whoOf = (o: Row) => [h(o.customer_name), o.tg_username ? `@${h(o.tg_username)}` : '', `#u${o.tg_user_id}`].filter(Boolean).join(' · ');
+async function tellOwnersRating(o: Row, comment = '') {
+  const s = await getSettings();
+  const T = tx(s.admin_lang);
+  const head = comment ? T.teamReview(o.id, whoOf(o)) : T.teamRating(o.id, `${stars(o.rating)} (${o.rating}/5)`, whoOf(o));
+  const text = `${o.rating && o.rating <= 3 ? '⚠️ ' : ''}${head}${comment ? `\n${o.rating ? `${stars(o.rating)}\n` : ''}«${h(comment)}»` : ''}`;
+  for (const id of ADMIN_IDS) await send(id, text, {}, 2);
+}
+// One rating per delivered order, only by its buyer (bot buttons or the mini app).
+async function rateOrder(id: number, uid: number, rating: number, comment = '') {
+  if (!(Number.isInteger(rating) && rating >= 1 && rating <= 5)) throw new Fail('bad_rating');
+  const patch: Row = { rating, rated_at: new Date().toISOString() };
+  const note = str(comment, LIMITS.review);
+  if (note) patch.rating_comment = note;
+  const { data: o } = await db.from('orders').update(patch)
+    .eq('id', id).eq('tg_user_id', uid).eq('status', 'done').is('rating', null).select('*').maybeSingle();
+  if (!o) throw new Fail('rated', 409);
+  if (o.rating_msg) {
+    await tg('editMessageText', {
+      chat_id: o.rating_msg.chat_id, message_id: o.rating_msg.message_id, parse_mode: 'HTML',
+      text: `${buyerStatusText(o)}\n\n${tx(o.lang).rated(stars(rating))}`,
+    });
+  }
+  await tellOwnersRating(o, note);
+  return o;
+}
+
+// ---------------------------------------------------------------- buyers, back in stock, reminders, news
+async function touchCustomer(u: Row, lang?: string, extra: Row = {}) {
+  const row: Row = {
+    tg_user_id: u.id, first_name: str(u.first_name, 64), username: u.username ? str(u.username, 64) : null,
+    last_seen: new Date().toISOString(), ...extra,
+  };
+  if (lang) row.lang = lang === 'ru' ? 'ru' : 'uz';
+  const { data } = await db.from('customers').upsert(row, { onConflict: 'tg_user_id' }).select('news').maybeSingle();
+  return data;
+}
+
+// Products that came back: tell everyone who asked, once.
+async function notifyWaiters(productId: number) {
+  const rows = (await rpc('shop_take_waits', { p_id: productId })) as unknown as Row[];
+  if (!rows?.length) return 0;
+  const { data: p } = await db.from('products').select('*').eq('id', productId).maybeSingle();
+  if (!p) return 0;
+  for (const w of rows) {
+    const l: Lang = w.lang === 'ru' ? 'ru' : 'uz';
+    const T = tx(l);
+    const [hex, size] = String(w.vkey).split('|');
+    const color = p.colors?.find((c: Row) => c.hex === hex);
+    const variant = [color && pick(color, 'name', l), size].filter(Boolean).join(' · ');
+    const text = `${T.backIn(h(pick(p, 'name', l)))}${variant ? `\n${h(variant)}` : ''}\n💰 ${fmt(p.price)} ${T.cur}\n\n${T.backInHint}`;
+    const reply_markup = { inline_keyboard: [[await appButton(T.openProduct, w.tg_user_id, `p_${p.id}`)]] };
+    const photo = photosFor(p, hex || null)[0];
+    const r = photo && /^https:\/\//.test(photo)
+      ? await tg('sendPhoto', { chat_id: w.tg_user_id, photo, caption: text, parse_mode: 'HTML', reply_markup }, 2)
+      : await send(w.tg_user_id, text, { reply_markup }, 2);
+    if (!r.ok && unreachable(r)) await markBlocked(w.tg_user_id);
+    await sleep(40);
+  }
+  return rows.length;
+}
+
+// Carts left for remind_hours (and not older than 3 days) get one reminder per change of the cart.
+async function remindCarts() {
+  const s = await getSettings();
+  const hours = Number(s.remind_hours) || 0;
+  if (!hours) return 0;
+  const now = Date.now();
+  const { data: rows } = await db.from('customers').select('*').eq('blocked', false)
+    .lt('cart_at', new Date(now - hours * 3600e3).toISOString()).gt('cart_at', new Date(now - 72 * 3600e3).toISOString())
+    .order('cart_at').limit(100);
+  let n = 0;
+  for (const c of rows ?? []) {
+    if (c.reminded_at && Date.parse(c.reminded_at) >= Date.parse(c.cart_at)) continue;
+    // Claim it first, so two runs never remind twice.
+    const { data: claimed } = await db.from('customers').update({ reminded_at: new Date().toISOString() })
+      .eq('tg_user_id', c.tg_user_id).eq('cart_at', c.cart_at).or(`reminded_at.is.null,reminded_at.lt."${c.cart_at}"`)
+      .select('tg_user_id').maybeSingle();
+    if (!claimed) continue;
+    const { count } = await db.from('orders').select('id', { count: 'exact', head: true })
+      .eq('tg_user_id', c.tg_user_id).gte('created_at', c.cart_at);
+    if (count) continue;
+    const cart = cleanCart(c.cart);
+    const { data: ps } = await db.from('products').select('*').in('id', cart.length ? cart.map((i) => i.id) : [0]);
+    const l: Lang = c.lang === 'ru' ? 'ru' : 'uz';
+    const lines = cart.map((i) => {
+      const p = (ps ?? []).find((x: Row) => x.id === i.id);
+      if (!p || variantQty(p, i.color, i.size) < 1) return '';
+      const color = p.colors?.find((x: Row) => x.hex === i.color);
+      const meta = [color && pick(color, 'name', l), i.size].filter(Boolean).join(', ');
+      return `• ${h(pick(p, 'name', l))}${meta ? ` — ${h(meta)}` : ''} × ${i.qty}`;
+    }).filter(Boolean);
+    if (!lines.length) continue;
+    const T = tx(l);
+    const r = await send(c.tg_user_id, T.cartRemind(lines.slice(0, 10).join('\n')), {
+      reply_markup: { inline_keyboard: [[await appButton(T.openCart, c.tg_user_id, 'cart')]] },
+    }, 2);
+    if (r.ok) n++;
+    else if (unreachable(r)) await markBlocked(c.tg_user_id);
+    await sleep(40);
+  }
+  return n;
+}
+
+async function sendNews(text: string, product: Row | null, chatId: number, lang: string) {
+  const l: Lang = lang === 'ru' ? 'ru' : 'uz';
+  const T = tx(l);
+  const open = product ? await appButton(T.openProduct, chatId, `p_${product.id}`) : await appButton(T.openShop, chatId, 'shop');
+  const reply_markup = { inline_keyboard: [[open], [{ text: T.unsub, callback_data: 'unsub' }]] };
+  const body = h(text) + (product ? `\n\n<b>${h(pick(product, 'name', l))}</b> · ${fmt(product.price)} ${T.cur}` : '');
+  const photo = product ? photosFor(product, product.colors?.[0]?.hex)[0] || product.photos?.[0] : null;
+  return photo && /^https:\/\//.test(photo)
+    ? await tg('sendPhoto', { chat_id: chatId, photo, caption: body, parse_mode: 'HTML', reply_markup }, 2)
+    : await send(chatId, body, { reply_markup }, 2);
+}
+
+// Sends the news that is going out, ~20 messages a second, until the time budget ends.
+// A lease keeps a second run (the scheduler) from sending at the same time.
+async function runBroadcasts(budgetMs = 90000) {
+  const until = Date.now() + budgetMs;
+  const lease = () => new Date(Date.now() + 150000).toISOString();
+  for (;;) {
+    const { data: next } = await db.from('broadcasts').select('id').eq('status', 'sending').order('id').limit(1).maybeSingle();
+    if (!next) return;
+    const { data: bc } = await db.from('broadcasts').update({ lease_until: lease() })
+      .eq('id', next.id).eq('status', 'sending').or(`lease_until.is.null,lease_until.lt."${new Date().toISOString()}"`)
+      .select('*').maybeSingle();
+    if (!bc) return;
+    const product = bc.product_id ? (await db.from('products').select('*').eq('id', bc.product_id).maybeSingle()).data : null;
+    let { cursor, sent, failed } = bc;
+    let finished = false;
+    while (Date.now() < until) {
+      const { data: batch } = await db.from('customers').select('tg_user_id, lang')
+        .eq('news', true).eq('blocked', false).gt('tg_user_id', cursor).order('tg_user_id').limit(20);
+      if (!batch?.length) { finished = true; break; }
+      for (const c of batch) {
+        const r = await sendNews(bc.text, product, c.tg_user_id, c.lang);
+        if (r.ok) sent++;
+        else {
+          failed++;
+          if (unreachable(r)) await markBlocked(c.tg_user_id);
+        }
+        cursor = c.tg_user_id;
+        await sleep(45);
+      }
+      const { data: now } = await db.from('broadcasts').update({ cursor, sent, failed, lease_until: lease() })
+        .eq('id', bc.id).select('status').single();
+      if (now?.status !== 'sending') return; // stopped by the owner
+    }
+    await db.from('broadcasts').update({
+      cursor, sent, failed, lease_until: null, ...(finished ? { status: 'done', finished_at: new Date().toISOString() } : {}),
+    }).eq('id', bc.id).eq('status', 'sending');
+    if (!finished) return;
+  }
+}
+
+async function runCron() {
+  const reminded = await remindCarts();
+  await runBroadcasts(90000);
+  return { reminded };
+}
+
+// ---------------------------------------------------------------- Excel export (a small .xlsx, no libraries)
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(b: Uint8Array) {
+  let c = 0xffffffff;
+  for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+// A zip archive without compression ("stored"), which is all an .xlsx needs.
+export function zipStore(files: [string, string][]): Uint8Array<ArrayBuffer> {
+  const chunks: Uint8Array[] = [];
+  const central: Uint8Array[] = [];
+  let offset = 0;
+  for (const [name, text] of files) {
+    const nb = enc.encode(name);
+    const data = enc.encode(text);
+    const crc = crc32(data);
+    const loc = new Uint8Array(30 + nb.length);
+    const v = new DataView(loc.buffer);
+    v.setUint32(0, 0x04034b50, true); v.setUint16(4, 20, true); v.setUint16(6, 0x0800, true);
+    v.setUint16(12, 0x21, true); v.setUint32(14, crc, true); v.setUint32(18, data.length, true); v.setUint32(22, data.length, true);
+    v.setUint16(26, nb.length, true); loc.set(nb, 30);
+    const cen = new Uint8Array(46 + nb.length);
+    const w = new DataView(cen.buffer);
+    w.setUint32(0, 0x02014b50, true); w.setUint16(4, 20, true); w.setUint16(6, 20, true); w.setUint16(8, 0x0800, true);
+    w.setUint16(14, 0x21, true); w.setUint32(16, crc, true); w.setUint32(20, data.length, true); w.setUint32(24, data.length, true);
+    w.setUint16(28, nb.length, true); w.setUint32(42, offset, true); cen.set(nb, 46);
+    chunks.push(loc, data);
+    central.push(cen);
+    offset += loc.length + data.length;
+  }
+  const size = central.reduce((a, c) => a + c.length, 0);
+  const end = new Uint8Array(22);
+  const e = new DataView(end.buffer);
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+  e.setUint32(12, size, true); e.setUint32(16, offset, true);
+  const all = [...chunks, ...central, end];
+  const out = new Uint8Array(all.reduce((a, c) => a + c.length, 0));
+  let at = 0;
+  for (const c of all) { out.set(c, at); at += c.length; }
+  return out;
+}
+const xesc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
+  // deno-lint-ignore no-control-regex
+  .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '');
+const colName = (i: number) => {
+  let s = '';
+  for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
+  return s;
+};
+// rows[0] is the header (bold, frozen). Numbers in moneyCols get a thousands separator.
+export function xlsx(rows: unknown[][], widths: number[], moneyCols: number[], sheet = 'Orders'): Uint8Array<ArrayBuffer> {
+  const NS = 'http://schemas.openxmlformats.org';
+  const cells = rows.map((r, ri) => `<row r="${ri + 1}">${r.map((v, ci) => {
+    if (v === null || v === undefined || v === '') return '';
+    const ref = `${colName(ci)}${ri + 1}`;
+    if (typeof v === 'number' && Number.isFinite(v)) return `<c r="${ref}"${moneyCols.includes(ci) ? ' s="2"' : ''}><v>${v}</v></c>`;
+    return `<c r="${ref}" t="inlineStr"${ri === 0 ? ' s="1"' : ''}><is><t xml:space="preserve">${xesc(String(v))}</t></is></c>`;
+  }).join('')}</row>`).join('');
+  const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  return zipStore([
+    ['[Content_Types].xml', `${head}<Types xmlns="${NS}/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`],
+    ['_rels/.rels', `${head}<Relationships xmlns="${NS}/package/2006/relationships"><Relationship Id="rId1" Type="${NS}/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+    ['xl/workbook.xml', `${head}<workbook xmlns="${NS}/spreadsheetml/2006/main" xmlns:r="${NS}/officeDocument/2006/relationships"><sheets><sheet name="${xesc(sheet.slice(0, 31))}" sheetId="1" r:id="rId1"/></sheets></workbook>`],
+    ['xl/_rels/workbook.xml.rels', `${head}<Relationships xmlns="${NS}/package/2006/relationships"><Relationship Id="rId1" Type="${NS}/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${NS}/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`],
+    ['xl/styles.xml', `${head}<styleSheet xmlns="${NS}/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`],
+    ['xl/worksheets/sheet1.xml', `${head}<worksheet xmlns="${NS}/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${widths.map((wd, i) => `<col min="${i + 1}" max="${i + 1}" width="${wd}" customWidth="1"/>`).join('')}</cols><sheetData>${cells}</sheetData></worksheet>`],
+  ]);
+}
+const tashkentTime = (iso: string) => {
+  const d = new Date(Date.parse(iso) + 5 * 3600e3).toISOString();
+  return `${dmy(d.slice(0, 10))} ${d.slice(11, 16)}`;
+};
+export function ordersXlsx(os: Row[], l: Lang) {
+  const T = tx(l);
+  const rows: unknown[][] = [T.xHead];
+  for (const o of os) {
+    const items = (o.items as Row[]).map((i) => {
+      const meta = [i.color && pick(i.color, 'name', l), i.size].filter(Boolean).join(', ');
+      return `${pick(i, 'name', l)}${meta ? ` (${meta})` : ''} × ${i.qty}`;
+    }).join('; ');
+    rows.push([
+      o.id, tashkentTime(o.created_at), T.st[o.status as keyof typeof T.st] ?? o.status, o.paid ? T.yes : T.no,
+      o.customer_name, o.phone, o.tg_username ? `@${o.tg_username}` : String(o.tg_user_id),
+      o.delivery === 'pickup' ? T.pickup : T.courier, o.address, o.delivery_date ? dmy(o.delivery_date) : '', o.delivery_slot,
+      T.payShort[o.payment] ?? o.payment, items, (o.items as Row[]).reduce((a, i) => a + Number(i.qty || 0), 0),
+      o.subtotal, o.discount || 0, o.promo_code || '', o.delivery_price, o.total,
+      o.courier ? `${o.courier.name} ${o.courier.phone}` : '', o.comment, o.rating ?? '', o.rating_comment || '',
+    ]);
+  }
+  return xlsx(rows, [7, 16, 14, 10, 20, 16, 16, 13, 28, 13, 15, 11, 50, 8, 14, 11, 12, 12, 14, 24, 28, 8, 30], [14, 15, 17, 18],
+    l === 'ru' ? 'Заказы' : 'Buyurtmalar');
+}
+const periodSince = (period: unknown) => {
+  const clock = deliveryClock();
+  const day = (n: number) => new Date(Date.parse(`${clock.today}T00:00:00+05:00`) - n * 86400 * 1000).toISOString();
+  return period === 'today' ? day(0) : period === '7d' ? day(6) : period === '30d' ? day(29) : null;
+};
 async function notifyBuyerPaid(o: Row) {
   const T = tx(o.lang);
   const r = await send(o.tg_user_id, T.buyerPaid(o.id, `${fmt(o.total)} ${T.cur}`), {}, 3);
@@ -619,6 +1014,9 @@ async function changeStatus(id: number, from: string | null, to: string, courier
     await refreshTeamMessages(o, s);
     const notice = await notifyBuyerStatus(o);
     if (notice) o = { ...o, status_notice: notice };
+    if (o.status === 'canceled') {
+      for (const pid of new Set((o.items as Row[]).filter((i) => i.tracked).map((i) => Number(i.id)))) later(notifyWaiters(pid));
+    }
   }
   return { order: o, changed: !!r.changed };
 }
@@ -641,6 +1039,20 @@ async function onUpdate(u: Row) {
   const role = chat.type === 'private' ? await roleOf(m.from.id) : null;
   const teamHere = inOrdersChat || !!role;
 
+  // A reply to the "rate the order" message is a review of that order.
+  // (Checked first: the owner may also be a buyer of their own shop.)
+  if (chat.type === 'private' && m.reply_to_message && (text || m.caption)) {
+    const { data: rated } = await db.from('orders').select('*').eq('tg_user_id', m.from.id)
+      .eq('rating_msg->>message_id', String(m.reply_to_message.message_id)).maybeSingle();
+    if (rated) {
+      const note = str(text || m.caption, LIMITS.review);
+      const { data: o } = await db.from('orders').update({ rating_comment: note }).eq('id', rated.id).select('*').single();
+      await tellOwnersRating(o ?? rated, note);
+      await send(chat.id, tx(rated.lang).reviewThanks, { reply_parameters: { message_id: m.message_id } });
+      return;
+    }
+  }
+
   // The team replies to a buyer's message (or to an order) → send the reply to the buyer.
   if (teamHere && m.reply_to_message) {
     const r = m.reply_to_message;
@@ -661,6 +1073,7 @@ async function onUpdate(u: Row) {
   const l: Lang = m.from.language_code === 'ru' ? 'ru' : 'uz';
   const T = tx(l);
   if (text.startsWith('/start')) {
+    await touchCustomer(m.from, l, { blocked: false });
     const shop = h(s.shop_name || 'Do‘kon');
     const kb = WEBAPP_URL ? { inline_keyboard: [[{ text: T.openShop, web_app: { url: WEBAPP_URL } }]] } : undefined;
     const note = role === 'owner' ? T.welcomeAdmin : role === 'manager' ? T.welcomeManager : '';
@@ -684,6 +1097,20 @@ async function onUpdate(u: Row) {
 
 async function onCallback(q: Row) {
   const [kind, id, status, from] = String(q.data ?? '').split(':');
+  if (kind === 'rate') {
+    const l = q.from.language_code === 'ru' ? 'ru' : 'uz';
+    try {
+      const o = await rateOrder(Number(id), Number(q.from.id), Number(status));
+      return tg('answerCallbackQuery', { callback_query_id: q.id, text: tx(o.lang).rateDone });
+    } catch {
+      return tg('answerCallbackQuery', { callback_query_id: q.id, text: tx(l).rateAlready, show_alert: true });
+    }
+  }
+  if (kind === 'unsub') {
+    await db.from('customers').update({ news: false }).eq('tg_user_id', q.from.id);
+    const { data: c } = await db.from('customers').select('lang').eq('tg_user_id', q.from.id).maybeSingle();
+    return tg('answerCallbackQuery', { callback_query_id: q.id, text: tx(c?.lang).unsubbed, show_alert: true });
+  }
   if (kind !== 'st') return tg('answerCallbackQuery', { callback_query_id: q.id });
   const s = await getSettings();
   const fromOrdersChat = s.orders_chat && String(q.message?.chat?.id) === String(s.orders_chat);
@@ -703,13 +1130,67 @@ async function onCallback(q: Row) {
 
 // ---------------------------------------------------------------- mini app API
 const ORDER_FIELDS_BUYER =
-  'id, created_at, items, subtotal, delivery_price, total, status, delivery, address, payment, paid, courier, delivery_date, delivery_slot, contact_method';
+  'id, created_at, items, subtotal, delivery_price, total, status, delivery, address, payment, paid, courier, delivery_date, delivery_slot, ' +
+  'contact_method, promo_code, discount, rating, rating_comment';
 const MANAGER_ACTIONS = ['admin.data', 'admin.orders', 'admin.order', 'admin.set_status', 'admin.retry_notice'];
 
 async function onAction(user: Row, age: number, b: Row) {
   const action = String(b.action ?? '');
   const role = await roleOf(user.id);
-  if (action === 'me') return { admin: !!role, role };
+  if (action === 'me') {
+    const c = await touchCustomer(user, b.lang);
+    return { admin: !!role, role, news: c?.news !== false };
+  }
+
+  // The cart is kept on the server only to remind about it later.
+  if (action === 'cart') {
+    const items = cleanCart(b.items);
+    await touchCustomer(user, b.lang, { cart: items, cart_at: items.length ? new Date().toISOString() : null });
+    return { ok: true };
+  }
+
+  if (action === 'news') {
+    await touchCustomer(user, b.lang, b.on === true ? { news: true, blocked: false } : { news: false });
+    return { news: b.on === true };
+  }
+
+  // "Tell me when it is back" for one variant that is sold out now.
+  if (action === 'wait_stock') {
+    const id = Number(b.id);
+    const key = String(b.key ?? '');
+    const { data: p } = await db.from('products').select('*').eq('id', id).maybeSingle();
+    if (!p || !p.visible) throw new Fail('unavailable');
+    const keys = p.track_stock ? variantKeys(p) : ['|'];
+    if (!keys.includes(key)) throw new Fail('stale', 409);
+    const [hex, size] = key.split('|');
+    if (p.track_stock ? variantQty(p, hex || null, size || null) > 0 : p.in_stock) throw new Fail('in_stock', 409);
+    const { count } = await db.from('stock_waits').select('product_id', { count: 'exact', head: true }).eq('tg_user_id', user.id);
+    if ((count ?? 0) >= LIMITS.waits) throw new Fail('limit');
+    const { error } = await db.from('stock_waits')
+      .upsert({ product_id: id, vkey: key, tg_user_id: user.id, lang: b.lang === 'ru' ? 'ru' : 'uz' });
+    if (error) throw error;
+    return { ok: true };
+  }
+
+  // Check a promo code in the checkout. The order checks it again in the database.
+  if (action === 'promo') {
+    const code = cleanCode(b.code);
+    if (!PROMO_RE.test(code)) throw new Fail('promo');
+    const { data: pr } = await db.from('promos').select('*').eq('code', code).maybeSingle();
+    const why = promoProblem(pr, Math.max(0, Math.floor(Number(b.subtotal)) || 0));
+    if (!pr || why === 'promo') throw new Fail('promo');
+    if (pr.once_per_user) {
+      const { count } = await db.from('orders').select('id', { count: 'exact', head: true })
+        .eq('tg_user_id', user.id).eq('promo_code', code).neq('status', 'canceled');
+      if (count) throw new Fail('promo_used');
+    }
+    return { promo: { code: pr.code, kind: pr.kind, value: pr.value, min_total: pr.min_total, active: true }, problem: why || null };
+  }
+
+  if (action === 'rate') {
+    const o = await rateOrder(Number(b.id), user.id, Math.floor(Number(b.rating)), String(b.comment ?? ''));
+    return { rating: o.rating, rating_comment: o.rating_comment };
+  }
 
   if (action === 'order') {
     if (!role) {
@@ -723,12 +1204,15 @@ async function onAction(user: Row, age: number, b: Row) {
     const ids = [...new Set(((b.items ?? []) as Row[]).map((i) => Number(i?.id)).filter(Boolean))].slice(0, LIMITS.lines);
     const { data: products, error: pe } = await db.from('products').select('*').in('id', ids.length ? ids : [0]);
     if (pe) throw pe;
-    const o = buildOrder(products ?? [], s, b);
+    const code = cleanCode(b.customer?.promo);
+    const promo = code ? (await db.from('promos').select('*').eq('code', code).maybeSingle()).data : null;
+    const o = buildOrder(products ?? [], s, b, deliveryClock(), promo);
     const r = await rpc('shop_place_order', {
       o: { ...o, tg_user_id: user.id, tg_username: user.username ?? null, open_limit: role ? 0 : LIMITS.openOrders },
     });
     const saved = r.order as Row;
     if (r.duplicate) return { id: saved.id, total: saved.total };
+    await touchCustomer(user, saved.lang, { cart: [], cart_at: null, blocked: false });
     await notifyTeamNew(saved, s);
     await sendStockAlerts(r.stock ?? [], products ?? [], s);
     await notifyBuyerNew(saved, s);
@@ -823,6 +1307,7 @@ async function onAction(user: Row, age: number, b: Row) {
     }
     case 'admin.restock': {
       const r = await rpc('shop_restock', { p_id: Number(b.id), p_key: String(b.key ?? ''), p_amount: Math.floor(Number(b.amount)) });
+      later(notifyWaiters(Number(b.id)));
       return r;
     }
     case 'admin.save_product': {
@@ -838,6 +1323,7 @@ async function onAction(user: Row, age: number, b: Row) {
         const moves = Object.keys(saved.stock).map((key) => ({ id: saved.id, key, before: Number(r.before?.[key] ?? 0), after: saved.stock[key] }));
         await sendStockAlerts(moves, [saved], await getSettings(), true);
       }
+      if (id) later(notifyWaiters(saved.id));
       return { product: saved };
     }
     case 'admin.delete_product': {
@@ -887,11 +1373,80 @@ async function onAction(user: Row, age: number, b: Row) {
       if (error) throw error;
       return { ok: true };
     }
-    case 'admin.report': {
-      const clock = deliveryClock();
-      const day = (n: number) => new Date(Date.parse(`${clock.today}T00:00:00+05:00`) - n * 86400 * 1000).toISOString();
-      const since = b.period === 'today' ? day(0) : b.period === '7d' ? day(6) : b.period === '30d' ? day(29) : null;
-      return { report: await rpc('shop_report', { p_since: since }) };
+    case 'admin.report':
+      return { report: await rpc('shop_report', { p_since: periodSince(b.period) }) };
+    case 'admin.export': {
+      const l: Lang = b.lang === 'ru' ? 'ru' : 'uz';
+      const period = ['today', '7d', '30d'].includes(b.period) ? b.period : 'all';
+      const since = periodSince(period);
+      let q = db.from('orders').select('*').order('id').limit(5000);
+      if (since) q = q.gte('created_at', since);
+      const { data: os, error } = await q;
+      if (error) throw error;
+      const T = tx(l);
+      const name = `${l === 'ru' ? 'zakazy' : 'buyurtmalar'}-${deliveryClock().today}.xlsx`;
+      const r = await tgFile('sendDocument', { chat_id: String(user.id), caption: T.exportCaption((os ?? []).length, T.periods[period]) },
+        'document', ordersXlsx(os ?? [], l), name, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      if (!r.ok) throw new Fail('export_send');
+      return { count: (os ?? []).length };
+    }
+    case 'admin.marketing': {
+      const [promos, news, subs, waits, carts] = await Promise.all([
+        db.from('promos').select('*').order('created_at', { ascending: false }),
+        db.from('broadcasts').select('*').order('id', { ascending: false }).limit(10),
+        db.from('customers').select('tg_user_id', { count: 'exact', head: true }).eq('news', true).eq('blocked', false),
+        db.from('stock_waits').select('product_id', { count: 'exact', head: true }),
+        db.from('customers').select('tg_user_id', { count: 'exact', head: true }).not('cart_at', 'is', null),
+      ]);
+      if (promos.error) throw promos.error;
+      return { promos: promos.data, broadcasts: news.data ?? [], subscribers: subs.count ?? 0, waits: waits.count ?? 0, carts: carts.count ?? 0 };
+    }
+    case 'admin.save_promo': {
+      const pr = cleanPromo(b.promo ?? {});
+      if (!PROMO_RE.test(pr.code)) throw new Fail('promo_code');
+      if (!pr.value) throw new Fail('promo_value');
+      if (b.fresh) {
+        const { data: ex } = await db.from('promos').select('code').eq('code', pr.code).maybeSingle();
+        if (ex) throw new Fail('promo_exists');
+      }
+      const { data, error } = await db.from('promos').upsert(pr, { onConflict: 'code' }).select('*').single();
+      if (error) throw error;
+      return { promo: data };
+    }
+    case 'admin.delete_promo': {
+      const { error } = await db.from('promos').delete().eq('code', cleanCode(b.code));
+      if (error) throw error;
+      return { ok: true };
+    }
+    case 'admin.broadcast': {
+      const text = str(b.text, LIMITS.news);
+      if (text.length < 2) throw new Fail('news_text');
+      const pid = Number(b.product_id) || null;
+      const product = pid ? (await db.from('products').select('*').eq('id', pid).maybeSingle()).data : null;
+      if (pid && !product) throw new Fail('not_found', 404);
+      if (b.test) {
+        const r = await sendNews(text, product, user.id, b.lang);
+        if (!r.ok) throw new Fail('news_test');
+        return { test: true };
+      }
+      const { count: busy } = await db.from('broadcasts').select('id', { count: 'exact', head: true }).eq('status', 'sending');
+      if (busy) throw new Fail('news_busy');
+      const { count: recent } = await db.from('broadcasts').select('id', { count: 'exact', head: true })
+        .gte('created_at', new Date(Date.now() - 24 * 3600e3).toISOString());
+      if ((recent ?? 0) >= 2) throw new Fail('news_limit');
+      const { count: total } = await db.from('customers').select('tg_user_id', { count: 'exact', head: true })
+        .eq('news', true).eq('blocked', false);
+      const { data: bc, error } = await db.from('broadcasts')
+        .insert({ text, product_id: pid, created_by: user.id, total: total ?? 0 }).select('*').single();
+      if (error) throw error;
+      later(runBroadcasts(100000));
+      return { broadcast: bc };
+    }
+    case 'admin.broadcast_stop': {
+      const { data } = await db.from('broadcasts').update({ status: 'stopped', finished_at: new Date().toISOString(), lease_until: null })
+        .eq('id', Number(b.id)).eq('status', 'sending').select('*').maybeSingle();
+      if (!data) throw new Fail('stale', 409);
+      return { broadcast: data };
     }
     case 'admin.upload': {
       const type = ['image/jpeg', 'image/png', 'image/webp'].includes(b.type) ? b.type : 'image/jpeg';
@@ -986,6 +1541,12 @@ export async function handle(req: Request) {
       return json({ ok: true, service: 'shop' });
     }
     const body = await req.json().catch(() => ({}));
+    if (body.action === 'cron') {
+      const { data } = await db.from('shop_kv').select('value').eq('key', 'cron_key').maybeSingle();
+      if (!data?.value || !safeEqual(String(body.key ?? ''), String(data.value))) return json({ error: 'auth' }, 401);
+      later(runCron());
+      return json({ ok: true });
+    }
     const auth = await verifyInitData(String(body.initData ?? ''));
     if (!auth) return json({ error: 'auth' }, 401);
     return json(await onAction(auth.user, auth.age, body));
