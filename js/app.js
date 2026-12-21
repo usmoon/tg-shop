@@ -232,22 +232,33 @@ function gridHTML() {
   return `<div class="grid">${ps.map(card).join('')}</div>`;
 }
 
-// The banner shows the first category that has a product with a photo.
+// The banner follows the chosen chip: that category (how many models, one of its photos),
+// the sale (the biggest discount) or, with "All", the collection and the newest photo.
 function heroHTML() {
   const s = settings();
-  const tagline = lang() === 'ru' ? s.tagline_ru || s.tagline_uz : s.tagline_uz || s.tagline_ru;
-  const withPhoto = S.catalog.products.filter((p) => p.in_stock && p.photos?.length);
-  let cat = null;
-  let img = withPhoto[0]?.photos[0] || '';
-  for (const c of S.catalog.categories) {
-    const p = withPhoto.find((x) => x.category_id === c.id);
-    if (p) { cat = c; img = p.photos[0]; break; }
+  const all = S.catalog.products;
+  const withPhoto = all.filter((p) => p.in_stock && p.photos?.length);
+  const cat = typeof S.cat === 'number' ? S.catalog.categories.find((c) => c.id === S.cat) : null;
+  let title = t('collection');
+  let note = (lang() === 'ru' ? s.tagline_ru || s.tagline_uz : s.tagline_uz || s.tagline_ru) || s.shop_name || t('shop');
+  let first = withPhoto[0];
+  if (S.cat === 'sale') {
+    const off = (p) => Math.round((1 - p.price / p.old_price) * 100);
+    const sale = withPhoto.filter((p) => p.old_price > p.price);
+    title = t('sale');
+    note = t('saleUpTo', Math.max(0, ...all.filter((p) => p.old_price > p.price).map(off)));
+    first = sale.reduce((a, b) => (off(b) > off(a) ? b : a), sale[0]);
+  } else if (cat) {
+    title = L(cat, 'name');
+    note = t('models', all.filter((p) => p.category_id === cat.id).length);
+    first = withPhoto.find((p) => p.category_id === cat.id);
   }
+  const img = first?.photos[0] || '';
   return `<section class="hero">
     ${img ? `<img src="${esc(img)}" alt="">` : ''}
-    <small>${esc(tagline || t('collection'))}</small>
-    <strong>${esc(cat ? L(cat, 'name') : s.shop_name || t('shop'))}</strong>
-    ${cat ? `<button data-act="hero" data-id="${cat.id}">${t('viewModels')}${icon.arrow}</button>` : ''}
+    <small>${esc(note)}</small>
+    <strong>${esc(title)}</strong>
+    <button data-act="hero">${t('viewModels')}${icon.arrow}</button>
   </section>`;
 }
 
@@ -277,10 +288,8 @@ A.cat = (d) => {
   TG.haptic.sel();
   render();
 };
-A.hero = (d) => {
-  S.cat = Number(d.id);
+A.hero = () => {
   TG.haptic.sel();
-  render();
   root.querySelector('.search')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 };
 A['search-clear'] = () => { S.q = ''; render(); };

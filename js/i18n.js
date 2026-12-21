@@ -197,6 +197,8 @@ const uz = {
   favRemove: 'Sevimlilardan olib tashlash',
   addCart: 'Savatga qo‘shish',
   collection: 'Yangi kolleksiya',
+  models: (n) => `${n} ta model`,
+  saleUpTo: (n) => `−${n}% gacha chegirmalar`,
   viewModels: 'Modellarni ko‘rish',
   cartHint: 'Yetkazib berish narxi rasmiylashtirishda hisoblanadi',
   descr: 'Tavsif',
@@ -402,6 +404,11 @@ const ru = {
   favRemove: 'Убрать из избранного',
   addCart: 'Добавить в корзину',
   collection: 'Новая коллекция',
+  models: (n) => {
+    const a = n % 10, h = n % 100;
+    return `${n} ${a === 1 && h !== 11 ? 'модель' : a >= 2 && a <= 4 && (h < 12 || h > 14) ? 'модели' : 'моделей'}`;
+  },
+  saleUpTo: (n) => `скидки до −${n}%`,
   viewModels: 'Смотреть модели',
   cartHint: 'Стоимость доставки рассчитается при оформлении',
   descr: 'Описание',

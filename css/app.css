@@ -110,7 +110,7 @@ a { color: var(--acc); }
 .hero {
   position: relative; isolation: isolate; overflow: hidden;
   margin: 0 var(--pad); padding: 20px; border-radius: var(--r);
-  min-height: clamp(182px, 48vw, 278px);
+  min-height: clamp(204px, 54vw, 278px); /* room for a two-line name, so the chips below don't jump */
   display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 13px;
   background: var(--hero); color: var(--text);
   animation: enter .4s ease-out;
