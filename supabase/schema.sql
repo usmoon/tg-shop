@@ -109,3 +109,213 @@ grant all on public.categories, public.products, public.orders, public.shop_sett
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values ('products', 'products', true, 5242880, array['image/jpeg', 'image/png', 'image/webp'])
 on conflict (id) do nothing;
+
+-- =====================================================================================
+-- v2 (safe to run again): stock by colour × size, delivery time, courier, payment mark,
+-- reliable notifications, managers, sales report.
+-- =====================================================================================
+
+-- Stock: products.stock = {"<colour hex>|<size>": qty}. Without colours the hex part is empty,
+-- without sizes the size part is empty. track_stock = false keeps the old "in stock" switch.
+alter table public.products add column if not exists track_stock boolean not null default false;
+alter table public.products add column if not exists stock jsonb not null default '{}';
+alter table public.products add column if not exists version integer not null default 1;
+
+alter table public.orders add column if not exists nonce text;                 -- one tap = one order
+alter table public.orders add column if not exists delivery_date date;
+alter table public.orders add column if not exists delivery_slot text not null default '';
+alter table public.orders add column if not exists contact_method text not null default 'phone';
+alter table public.orders add column if not exists location jsonb;             -- {lat, lon}
+alter table public.orders add column if not exists paid boolean not null default false;
+alter table public.orders add column if not exists paid_at timestamptz;
+alter table public.orders add column if not exists courier jsonb;              -- {name, phone} while shipping
+alter table public.orders add column if not exists admin_notice text;          -- 'sent' | 'failed'
+alter table public.orders add column if not exists status_notice text;
+alter table public.orders add column if not exists payment_notice text;
+alter table public.orders add column if not exists stock_returned boolean not null default false;
+alter table public.orders add column if not exists updated_at timestamptz not null default now();
+create unique index if not exists orders_nonce_idx on public.orders (tg_user_id, nonce) where nonce is not null;
+create index if not exists orders_status_idx on public.orders (status, id desc);
+alter table public.orders drop constraint if exists orders_payment_check;
+alter table public.orders add constraint orders_payment_check check (payment in ('cash', 'card', 'click', 'payme'));
+
+-- Managers: work with orders in the mini app. Owners stay in the ADMIN_IDS secret.
+create table if not exists public.staff (
+  tg_user_id bigint primary key,
+  name text not null default '',
+  created_at timestamptz not null default now()
+);
+alter table public.staff enable row level security;
+grant all on public.staff to service_role;
+
+-- A cancelled order stays cancelled (its stock has already gone back).
+create or replace function public.shop_order_guard() returns trigger language plpgsql as $$
+begin
+  if old.status = 'canceled' and new.status <> 'canceled' then raise exception 'closed'; end if;
+  new.updated_at := now();
+  return new;
+end $$;
+drop trigger if exists shop_order_guard on public.orders;
+create trigger shop_order_guard before update on public.orders for each row execute function public.shop_order_guard();
+
+-- Place an order in one transaction: same nonce → the same order; prices and visibility are checked
+-- again; every tracked line takes its stock or the whole order is refused.
+create or replace function public.shop_place_order(o jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  uid bigint := (o->>'tg_user_id')::bigint;
+  it jsonb; p public.products; k text; n int; q int;
+  saved public.orders; moved jsonb := '[]';
+begin
+  perform pg_advisory_xact_lock(uid);
+  if o->>'nonce' is not null then
+    select * into saved from public.orders where tg_user_id = uid and nonce = o->>'nonce';
+    if found then return jsonb_build_object('order', to_jsonb(saved), 'stock', '[]'::jsonb, 'duplicate', true); end if;
+  end if;
+  if coalesce((o->>'open_limit')::int, 0) > 0
+     and (select count(*) from public.orders where tg_user_id = uid and status = 'new') >= (o->>'open_limit')::int then
+    raise exception 'too_many_open';
+  end if;
+  perform 1 from public.products
+   where id in (select (x->>'id')::bigint from jsonb_array_elements(o->'items') x) order by id for update;
+  for it in select value from jsonb_array_elements(o->'items') loop
+    select * into p from public.products where id = (it->>'id')::bigint;
+    if not found or not p.visible or p.price <> (it->>'price')::int
+       or p.track_stock <> coalesce((it->>'tracked')::boolean, false) then
+      raise exception 'stale';
+    end if;
+    if p.track_stock then
+      k := it->>'key';
+      n := (it->>'qty')::int;
+      q := coalesce((p.stock->>k)::int, -1);
+      if q < n then raise exception 'unavailable'; end if;
+      update public.products set stock = jsonb_set(stock, array[k], to_jsonb(q - n)), version = version + 1, updated_at = now()
+       where id = p.id;
+      moved := moved || jsonb_build_object('id', p.id, 'key', k, 'before', q, 'after', q - n);
+    elsif not p.in_stock then
+      raise exception 'unavailable';
+    end if;
+  end loop;
+  insert into public.orders (tg_user_id, tg_username, nonce, lang, customer_name, phone, delivery, address, comment, payment,
+      items, subtotal, delivery_price, total, delivery_date, delivery_slot, contact_method, location)
+  values (uid, o->>'tg_username', o->>'nonce', coalesce(o->>'lang', 'uz'), o->>'customer_name', o->>'phone', o->>'delivery',
+      coalesce(o->>'address', ''), coalesce(o->>'comment', ''), o->>'payment', o->'items',
+      (o->>'subtotal')::int, (o->>'delivery_price')::int, (o->>'total')::int,
+      nullif(o->>'delivery_date', '')::date, coalesce(o->>'delivery_slot', ''), coalesce(o->>'contact_method', 'phone'),
+      nullif(o->'location', 'null'::jsonb))
+  returning * into saved;
+  return jsonb_build_object('order', to_jsonb(saved), 'stock', moved, 'duplicate', false);
+end $$;
+
+-- Change the status. p_from guards against a stale screen. Cancelling returns the stock exactly once.
+create or replace function public.shop_set_status(p_id bigint, p_from text, p_to text, p_courier jsonb default null) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare o public.orders; it jsonb; k text;
+begin
+  if p_to not in ('new', 'accepted', 'shipping', 'done', 'canceled') then raise exception 'bad_status'; end if;
+  select * into o from public.orders where id = p_id for update;
+  if not found then raise exception 'not_found'; end if;
+  if p_from is not null and o.status <> p_from then raise exception 'stale'; end if;
+  if o.status = 'canceled' then
+    if p_to = 'canceled' then return jsonb_build_object('order', to_jsonb(o), 'changed', false); end if;
+    raise exception 'closed';
+  end if;
+  if o.status = p_to and (p_to <> 'shipping' or p_courier is null or o.courier is not distinct from p_courier) then
+    return jsonb_build_object('order', to_jsonb(o), 'changed', false);
+  end if;
+  update public.orders
+     set status = p_to,
+         courier = case when p_to = 'shipping' then coalesce(p_courier, case when o.status = 'shipping' then o.courier end) end,
+         status_notice = null
+   where id = p_id returning * into o;
+  if p_to = 'canceled' and not o.stock_returned then
+    for it in select value from jsonb_array_elements(o.items) loop
+      if coalesce((it->>'tracked')::boolean, false) then
+        k := it->>'key';
+        update public.products
+           set stock = jsonb_set(stock, array[k], to_jsonb((stock->>k)::int + (it->>'qty')::int)), version = version + 1, updated_at = now()
+         where id = (it->>'id')::bigint and track_stock and stock ? k;
+      end if;
+    end loop;
+    update public.orders set stock_returned = true where id = p_id returning * into o;
+  end if;
+  return jsonb_build_object('order', to_jsonb(o), 'changed', true);
+end $$;
+
+-- Restock: the amount is added to what is there now, so a sale made meanwhile is never overwritten.
+create or replace function public.shop_restock(p_id bigint, p_key text, p_amount int) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare q int; v int;
+begin
+  if p_amount is null or p_amount < 1 or p_amount > 100000 then raise exception 'bad_amount'; end if;
+  update public.products
+     set stock = jsonb_set(stock, array[p_key], to_jsonb((stock->>p_key)::int + p_amount)), version = version + 1, updated_at = now()
+   where id = p_id and track_stock and stock ? p_key
+   returning (stock->>p_key)::int, version into q, v;
+  if not found then raise exception 'stale'; end if;
+  return jsonb_build_object('qty', q, 'before', q - p_amount, 'version', v);
+end $$;
+
+-- Save a product. Stock from the editor is applied as a change against what the editor loaded
+-- (p_base), so sales made while the owner was editing stay counted.
+create or replace function public.shop_save_product(p_id bigint, p jsonb, p_base jsonb default '{}') returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare r public.products; old public.products; saved public.products; merged jsonb;
+begin
+  r := jsonb_populate_record(null::public.products, p);
+  if p_id is null then
+    insert into public.products (category_id, name_uz, name_ru, desc_uz, desc_ru, price, old_price, sizes, colors, photos,
+        in_stock, visible, is_new, track_stock, stock)
+    values (r.category_id, r.name_uz, r.name_ru, r.desc_uz, r.desc_ru, r.price, r.old_price, r.sizes, r.colors, r.photos,
+        r.in_stock, r.visible, r.is_new, r.track_stock, coalesce(r.stock, '{}'))
+    returning * into saved;
+    return jsonb_build_object('product', to_jsonb(saved), 'before', '{}'::jsonb);
+  end if;
+  select * into old from public.products where id = p_id for update;
+  if not found then raise exception 'not_found'; end if;
+  select coalesce(jsonb_object_agg(k, case when p_base ? k
+           then greatest(0, coalesce((old.stock->>k)::int, 0) + (r.stock->>k)::int - (p_base->>k)::int)
+           else greatest(0, (r.stock->>k)::int) end), '{}'::jsonb)
+    into merged from jsonb_object_keys(coalesce(r.stock, '{}')) k;
+  update public.products
+     set category_id = r.category_id, name_uz = r.name_uz, name_ru = r.name_ru, desc_uz = r.desc_uz, desc_ru = r.desc_ru,
+         price = r.price, old_price = r.old_price, sizes = r.sizes, colors = r.colors, photos = r.photos,
+         in_stock = r.in_stock, visible = r.visible, is_new = r.is_new, track_stock = r.track_stock,
+         stock = merged, version = version + 1, updated_at = now()
+   where id = p_id returning * into saved;
+  return jsonb_build_object('product', to_jsonb(saved), 'before', old.stock);
+end $$;
+
+-- Sales report since a moment (null = all time). Cancelled orders are counted apart.
+create or replace function public.shop_report(p_since timestamptz) returns jsonb
+language sql stable security definer set search_path = public as $$
+  with o as (select * from public.orders where created_at >= coalesce(p_since, '-infinity'::timestamptz)),
+  live as (select * from o where status <> 'canceled'),
+  lines as (
+    select (i->>'id')::bigint as id, i->>'name_uz' as name_uz, i->>'name_ru' as name_ru,
+           (i->>'qty')::int as qty, (i->>'price')::int * (i->>'qty')::int as amount
+      from live, jsonb_array_elements(live.items) i)
+  select jsonb_build_object(
+    'orders', (select count(*) from o),
+    'canceled', (select count(*) from o where status = 'canceled'),
+    'revenue', (select coalesce(sum(total), 0) from live),
+    'paid', (select coalesce(sum(total), 0) from live where paid),
+    'delivered', (select coalesce(sum(total), 0) from live where status = 'done'),
+    'items', (select coalesce(sum(qty), 0) from lines),
+    'by_status', (select coalesce(jsonb_object_agg(status, n), '{}'::jsonb) from (select status, count(*) as n from o group by status) s),
+    'top', (select coalesce(jsonb_agg(t), '[]'::jsonb) from (
+      select id, max(name_uz) as name_uz, max(name_ru) as name_ru, sum(qty) as qty, sum(amount) as amount
+        from lines group by id order by sum(qty) desc, sum(amount) desc limit 5) t));
+$$;
+
+-- These functions trust their input: only the Edge Function (service role) may call them.
+revoke all on function public.shop_place_order(jsonb) from public, anon, authenticated;
+revoke all on function public.shop_set_status(bigint, text, text, jsonb) from public, anon, authenticated;
+revoke all on function public.shop_restock(bigint, text, int) from public, anon, authenticated;
+revoke all on function public.shop_save_product(bigint, jsonb, jsonb) from public, anon, authenticated;
+revoke all on function public.shop_report(timestamptz) from public, anon, authenticated;
+grant execute on function public.shop_place_order(jsonb) to service_role;
+grant execute on function public.shop_set_status(bigint, text, text, jsonb) to service_role;
+grant execute on function public.shop_restock(bigint, text, int) to service_role;
+grant execute on function public.shop_save_product(bigint, jsonb, jsonb) to service_role;
+grant execute on function public.shop_report(timestamptz) to service_role;
