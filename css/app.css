@@ -130,7 +130,7 @@ body.grouped .chips { background: var(--bg2); }
   background: var(--bg2); font-size: 14px; font-weight: 500; white-space: nowrap;
 }
 body.grouped .chip { background: var(--section); }
-.chip.on { background: var(--text); color: var(--bg); }
+.chip.on, body.grouped .chip.on { background: var(--text); color: var(--bg); }
 .chip .cnt { opacity: .6; margin-left: 4px; font-weight: 400; }
 
 /* ---------- product grid ---------- */
