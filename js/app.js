@@ -1301,7 +1301,7 @@ async function boot() {
     if (S.admin && /^o_\d+$/.test(sp)) admin.openOrder(Number(sp.slice(2)));
     else if (S.admin && S.role === 'owner' && /^rs_\d+$/.test(sp)) admin.openStock(Number(sp.slice(3)));
     // From the morning summary: the orders, or the stock that is running out.
-    else if (S.admin && S.role === 'owner' && sp === 'adm_stock') admin.openTab('stock', 'low');
+    else if (S.admin && S.role === 'owner' && sp === 'adm_stock') admin.openTab('stock', 'all');
     else if (S.admin && sp === 'adm') admin.openTab('orders');
     else if (cur().name === 'profile') render();
   }).catch(() => { /* outside Telegram or not an admin */ });
