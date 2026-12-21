@@ -8,4 +8,6 @@ export const CONFIG = {
   SUPABASE_KEY: 'sb_publishable_FCZtU-KEd5T0zSPDBpKNMQ_mzTtvYmm',
   // Name of the Edge Function (supabase/functions/shop)
   FUNCTION: 'shop',
+  // Optional logo image for the header (a wide wordmark works best). Empty = shop name from the settings.
+  LOGO: 'img/logo.png',
 };

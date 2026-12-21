@@ -22,11 +22,11 @@ export function init() {
   setColors();
 }
 
-// The shop has its own dark look, whatever the Telegram theme is.
-const BG = '#121212';
-const BAR = '#171717';
-const GOLD = '#e2bf9d';
-const GOLD_INK = '#171411';
+// The shop has its own light look (the channel's black on white), whatever the Telegram theme is.
+const BG = '#ffffff';
+const BAR = '#ffffff';
+const ACC = '#111111';
+const ACC_INK = '#ffffff';
 function setColors() {
   if (!ver('6.1')) return;
   try {
@@ -52,8 +52,8 @@ export function setMain(spec) {
       text: String(spec.text).slice(0, 64),
       is_visible: true,
       is_active: !spec.disabled,
-      color: spec.disabled ? '#2c2621' : GOLD,
-      text_color: spec.disabled ? '#8a837c' : GOLD_INK,
+      color: spec.disabled ? '#f2f0ed' : ACC,
+      text_color: spec.disabled ? '#a39d97' : ACC_INK,
     });
     if (spec.progress) MB.showProgress(false); else MB.hideProgress();
     return;

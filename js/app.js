@@ -6,6 +6,7 @@ import * as api from './api.js';
 import { icon } from './icons.js';
 import { deliveryCost } from './shared.js';
 import { installAdmin } from './admin.js';
+import { CONFIG } from './config.js';
 
 const root = document.getElementById('app');
 const tabsEl = document.getElementById('tabs');
@@ -171,7 +172,9 @@ function topBar() {
   }
   const name = settings().shop_name || t('shop');
   return `<header class="top">
-    <button class="logo" data-act="tab" data-v="home" aria-label="${esc(name)}"><span class="mono" aria-hidden="true">${esc(initials(name))}</span><span class="word">${esc(name)}</span></button>
+    <button class="logo" data-act="tab" data-v="home" aria-label="${esc(name)}">${CONFIG.LOGO
+      ? `<img class="wordmark" src="${esc(CONFIG.LOGO)}" alt="${esc(name)}">`
+      : `<span class="mono" aria-hidden="true">${esc(initials(name))}</span><span class="word">${esc(name)}</span>`}</button>
     <div class="langs" role="group" aria-label="Til / Язык">${langs}</div>
   </header>${api.isDemo ? `<div class="demo-bar">${t('demo')}</div>` : ''}`;
 }
@@ -758,6 +761,7 @@ async function boot() {
     render();
     return;
   }
+  document.title = settings().shop_name || t('shop');
   // Drop cart lines and favourites whose product no longer exists.
   S.cart = S.cart.filter((i) => prod(i.id));
   S.favs = S.favs.filter((id) => prod(id));
