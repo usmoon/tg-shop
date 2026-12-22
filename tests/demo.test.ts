@@ -49,6 +49,18 @@ Deno.test('demo: promo codes, ratings, back in stock, report', async () => {
   // Promo editor and news.
   await demoCall('admin.save_promo', { fresh: true, promo: { code: 'new-year', kind: 'percent', value: 15 } });
   await assertRejects(() => demoCall('admin.save_promo', { fresh: true, promo: { code: 'NEW-YEAR', value: 5 } }), Error, 'promo_exists');
+  // A set of one-time codes.
+  const { promos: set } = await demoCall('admin.promo_batch', { count: 20, name: ' Blogger ', promo: { kind: 'percent', value: 15, max_uses: 7 } });
+  assertEquals([set.length, new Set(set.map((x: { batch: string }) => x.batch)).size], [20, 1]);
+  assertEquals([set[0].max_uses, set[0].batch_name, set[0].used], [1, 'Blogger', 0]);
+  assertEquals((await demoCall('promo', { code: set[0].code, subtotal: p.price })).promo.value, 15);
+  for (const count of [0, 101]) {
+    await assertRejects(() => demoCall('admin.promo_batch', { count, promo: { value: 10 } }), Error, 'batch_count');
+  }
+  await assertRejects(() => demoCall('admin.promo_batch', { count: 5, promo: { value: 0 } }), Error, 'promo_value');
+  await demoCall('admin.delete_batch', { batch: set[0].batch });
+  await assertRejects(() => demoCall('promo', { code: set[1].code, subtotal: p.price }), Error, 'promo');
+  assertEquals((await demoCall('admin.marketing')).promos.some((x: { code: string }) => x.code === 'NEW-YEAR'), true);
   await demoCall('admin.broadcast', { text: 'Hello', test: false });
   await demoCall('admin.broadcast', { text: 'Hello again', test: false });
   await assertRejects(() => demoCall('admin.broadcast', { text: 'Third', test: false }), Error, 'news_limit');

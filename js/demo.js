@@ -1,7 +1,7 @@
 // Demo mode: drawn sample goods + a backend that lives in localStorage.
 import {
   cleanProduct, cleanCategory, cleanSettings, buildOrder, STATUSES, cleanCourier, variantKeys, variantQty,
-  cleanPromo, cleanCode, promoProblem, PROMO_RE, deliveryClock, LIMITS, endSale,
+  cleanPromo, cleanCode, newCodes, promoProblem, PROMO_RE, deliveryClock, LIMITS, endSale,
   payWaits, payTimes,
 } from './shared.js';
 
@@ -577,6 +577,24 @@ export async function demoCall(action, b) {
       persist();
       return { promo: clone(d.promos.find((x) => x.code === pr.code)) };
     }
+    case 'admin.promo_batch': {
+      const pr = cleanPromo({ ...(b.promo || {}), max_uses: 1, once_per_user: true, active: true });
+      if (!pr.value) fail('promo_value');
+      const n = Math.floor(Number(b.count));
+      if (!(n >= 1 && n <= LIMITS.promoBatch)) fail('batch_count');
+      if (d.promos.length + n > LIMITS.promos) fail('promo_limit');
+      const batch = crypto.randomUUID();
+      const batch_name = String(b.name || '').trim().slice(0, 40);
+      const made = newCodes(d.settings.shop_name, n).map((code) => ({ ...pr, code, batch, batch_name, used: 0, created_at: new Date().toISOString() }));
+      d.promos.unshift(...made);
+      persist();
+      return { promos: clone(made) };
+    }
+    case 'admin.delete_batch':
+      if (!b.batch) fail('not_found');
+      d.promos = d.promos.filter((x) => x.batch !== b.batch);
+      persist();
+      return { ok: true };
     case 'admin.delete_promo':
       d.promos = d.promos.filter((x) => x.code !== cleanCode(b.code));
       persist();

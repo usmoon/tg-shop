@@ -196,6 +196,26 @@ Deno.test('promo code: the discount must match, counted once, once per buyer, ca
   assertEquals(await usedOf(db, 'SALE10'), 1);
 });
 
+Deno.test('a set of one-time codes: each works for one order, a cancelled order gives it back', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 50, '#111111|L': 50 } });
+  await promo(db, { code: 'ALONE' });
+  await db.exec(`insert into public.promos (code, value, max_uses, batch, batch_name) values
+    ('NN-7K4P2M', 10, 1, 'b1', 'blogger'), ('NN-3H8R9T', 10, 1, 'b1', 'blogger')`);
+  assertEquals(await one(db, `select batch, batch_name from public.promos where code = 'ALONE'`), { batch: null, batch_name: '' });
+  const req = (uid: number, code: string) => order(uid, [line(p, '#111111|M')], { promo_code: code, discount: 10000, total: 90000 });
+  const a = await rpc(db, 'shop_place_order', req(1, 'NN-7K4P2M'));
+  await assertRejects(() => rpc(db, 'shop_place_order', req(2, 'NN-7K4P2M')), Error, 'promo');
+  await rpc(db, 'shop_place_order', req(2, 'NN-3H8R9T')); // the other codes of the set still work
+  await rpc(db, 'shop_set_status', a.order.id, 'new', 'canceled', null);
+  await rpc(db, 'shop_place_order', req(3, 'NN-7K4P2M'));
+  // Editing a code (an upsert of its own fields) keeps it in the set.
+  await db.exec(`insert into public.promos (code, value) values ('NN-3H8R9T', 20) on conflict (code) do update set value = excluded.value`);
+  assertEquals((await one(db, `select batch from public.promos where code = 'NN-3H8R9T'`)).batch, 'b1');
+  await db.exec(`delete from public.promos where batch = 'b1'`);
+  assertEquals((await one(db, 'select count(*)::int as n from public.promos')).n, 1);
+});
+
 Deno.test('promo code: used up, expired, switched off, minimum sum; amount codes', async () => {
   const db = await freshDb();
   const p = await product(db, { stock: { '#111111|M': 50, '#111111|L': 50 } });

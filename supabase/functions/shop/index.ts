@@ -16,9 +16,9 @@
 //   WEBAPP_URL          https address of the mini app (GitHub Pages)
 //   APP_LINK            optional, e.g. https://t.me/MyShopBot/shop — default https://t.me/<bot> (Main Mini App)
 // "Verify JWT" must be OFF for this function (Telegram does not send a JWT).
-// The database needs supabase/schema.sql (v8): stock, order functions, staff, promo codes, buyers, news,
+// The database needs supabase/schema.sql (v12): stock, order functions, staff, promo codes, buyers, news,
 // favourites for lower prices, the morning summary, delivery zones, cancelling by the buyer, product views,
-// sales in the shop itself, payment receipts, sales with an end, the time to pay.
+// sales in the shop itself, payment receipts, sales with an end, the time to pay, gifts, sets of one-time promo codes.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
@@ -296,7 +296,7 @@ export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
-  receipts: 5, gifts: 5,
+  receipts: 5, gifts: 5, promoBatch: 100, promos: 900,
 };
 const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
@@ -547,6 +547,20 @@ export function cleanPromo(p: Row) {
     until: /^\d{4}-\d{2}-\d{2}$/.test(String(p.until || '')) ? String(p.until) : null,
     active: p.active !== false,
   };
+}
+// A made-up code: the shop's letters and random characters. No vowels, so no accidental words, and none of the
+// look-alikes 0/O and 1/I/L. A code for one person is longer, so it cannot be guessed.
+const CODE_CHARS = 'BCDFGHJKMNPQRSTVWXYZ23456789';
+export function newCode(shop: unknown, len = 4) {
+  const words = String(shop ?? '').toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
+  const pre = words.length > 1 ? words.map((w) => w[0]).join('').slice(0, 4) : (words[0] || '').slice(0, 3);
+  const tail = Array.from(crypto.getRandomValues(new Uint32Array(len)), (x) => CODE_CHARS[x % CODE_CHARS.length]).join('');
+  return pre ? `${pre}-${tail}` : tail;
+}
+export function newCodes(shop: unknown, count: number) {
+  const set = new Set<string>();
+  while (set.size < count) set.add(newCode(shop, 6));
+  return [...set];
 }
 export function promoProblem(promo: Row | null, subtotal: number, clock = deliveryClock()) {
   if (!promo || !promo.active) return 'promo';
@@ -2049,6 +2063,32 @@ async function onAction(user: Row, age: number, b: Row) {
       const { data, error } = await db.from('promos').upsert(pr, { onConflict: 'code' }).select('*').single();
       if (error) throw error;
       return { promo: data };
+    }
+    // Many codes at once, each works for one order: for a blogger, for regular buyers.
+    case 'admin.promo_batch': {
+      const pr = cleanPromo({ ...(b.promo ?? {}), max_uses: 1, once_per_user: true, active: true });
+      if (!pr.value) throw new Fail('promo_value');
+      const n = int(b.count);
+      if (n < 1 || n > LIMITS.promoBatch) throw new Fail('batch_count');
+      // The marketing screen reads all codes at once, and the database gives at most 1000 rows.
+      const { count, error: ce } = await db.from('promos').select('code', { count: 'exact', head: true });
+      if (ce) throw ce;
+      if ((count ?? 0) + n > LIMITS.promos) throw new Fail('promo_limit');
+      const s = await getSettings();
+      const batch = crypto.randomUUID(), batch_name = str(b.name, 40);
+      for (let i = 0; ; i++) {
+        const { data, error } = await db.from('promos')
+          .insert(newCodes(s.shop_name, n).map((code) => ({ ...pr, code, batch, batch_name }))).select('*');
+        if (!error) return { promos: data };
+        if (error.code !== '23505' || i >= 2) throw error; // a code that already exists: make the set again
+      }
+    }
+    case 'admin.delete_batch': {
+      const batch = str(b.batch, 40);
+      if (!batch) throw new Fail('not_found', 404);
+      const { error } = await db.from('promos').delete().eq('batch', batch);
+      if (error) throw error;
+      return { ok: true };
     }
     case 'admin.delete_promo': {
       const { error } = await db.from('promos').delete().eq('code', cleanCode(b.code));

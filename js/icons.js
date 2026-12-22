@@ -40,5 +40,6 @@ export const icon = {
   arrow: s('<path d="M5 12h14M13 6l6 6-6 6"/>'),
   tag: s('<path d="M4.5 4.5h7l8.5 8.5-7 7L4.5 11.5V4.5Z"/><circle cx="8.5" cy="8.5" r="1.2"/>'),
   gift: s('<path d="M4 9h16v4H4zM5.5 13v7.5h13V13M12 9v11.5"/><path d="M12 9C10.5 5 7.5 4 7 6.2 6.7 8 9 9 12 9ZM12 9c1.5-4 4.5-5 5-2.8C17.3 8 15 9 12 9Z"/>'),
+  copy: s('<rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M15.5 5.5V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v9.5a1 1 0 0 0 1 1h.5"/>'),
   more: s('<circle cx="5.5" cy="12" r=".9"/><circle cx="12" cy="12" r=".9"/><circle cx="18.5" cy="12" r=".9"/>'),
 };

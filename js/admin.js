@@ -6,7 +6,7 @@ import * as TG from './tg.js';
 import * as api from './api.js';
 import { icon } from './icons.js';
 import {
-  cleanCourier, totalStock, variantKeys, vkey, photosFor, LIMITS, STATUSES, parseSizeChart, REMIND_HOURS, cleanCode, DIGEST_HOURS, LOW_STOCK, PAY_HOURS, shortTime,
+  cleanCourier, totalStock, variantKeys, vkey, photosFor, LIMITS, STATUSES, parseSizeChart, REMIND_HOURS, cleanCode, newCode, DIGEST_HOURS, LOW_STOCK, PAY_HOURS, shortTime,
   isWeak, weakReason, WEAK_VIEWERS, deliveryClock, fitHint, giftItem, FITS,
 } from './shared.js';
 
@@ -76,7 +76,7 @@ export function installAdmin(ctx) {
   S.sell = null; // a sale made in the shop: { id, color, size, qty, price, nonce }
   S.saving = false;
 
-  const adminScreens = ['admin', 'adm_order', 'adm_courier', 'adm_product', 'adm_cat', 'adm_restock', 'adm_sell', 'adm_promo', 'adm_zone', 'adm_gift'];
+  const adminScreens = ['admin', 'adm_order', 'adm_courier', 'adm_product', 'adm_cat', 'adm_restock', 'adm_sell', 'adm_promo', 'adm_batch', 'adm_zone', 'adm_gift'];
   const onAdmin = () => adminScreens.includes(cur().name);
   const isOwner = () => S.role === 'owner';
   const fail = (e) => { TG.haptic.err(); TG.alertBox(errText(e)); };
@@ -1294,13 +1294,30 @@ export function installAdmin(ctx) {
   const promoDead = (p) => !p.active || (p.until && p.until < new Date(Date.now() + 5 * 3600e3).toISOString().slice(0, 10)) ||
     (p.max_uses && p.used >= p.max_uses);
 
+  // One-time codes made together are one line of the list: {batch, batch_name, codes, …the first code's terms}.
+  const batchOf = (id) => {
+    const codes = (S.adm.mkt?.promos || []).filter((p) => p.batch === id);
+    return codes.length ? { ...codes[0], codes } : null;
+  };
+  const promoList = () => S.adm.mkt.promos
+    .filter((p, i, a) => !p.batch || a.findIndex((x) => x.batch === p.batch) === i)
+    .map((p) => (p.batch ? batchOf(p.batch) : p));
+  const batchSub = (b) => [
+    t('batchUsed', b.codes.filter((p) => p.used).length, b.codes.length),
+    b.min_total ? t('promoFrom', money(b.min_total)) : '',
+    b.until ? t('promoUntil', dmy(b.until)) : '',
+  ].filter(Boolean).join(' · ');
+
   TAB_HTML.marketing = () => {
     const m = S.adm.mkt;
     if (!m) return spinner();
     if (m.error) return emptyBlock(icon.x, t('err'), m.error, `<button class="btn" data-act="mkt-reload">${t('retry')}</button>`);
     const st = S.adm.data.settings;
     const promos = m.promos.length
-      ? m.promos.map((p) => `<button class="row" data-act="adm-promo" data-code="${esc(p.code)}">
+      ? promoList().map((p) => p.codes ? `<button class="row" data-act="adm-batch" data-id="${esc(p.batch)}">
+          <div class="row-main"><div class="row-title"><b>${esc(p.batch_name || t('batchNoName'))}</b> · ${promoWhat(p)}${p.codes.every(promoDead) ? ` · <span class="muted">${t('promoOff')}</span>` : ''}</div>
+          <div class="row-sub">${esc(batchSub(p))}</div></div>${icon.chev}</button>`
+        : `<button class="row" data-act="adm-promo" data-code="${esc(p.code)}">
           <div class="row-main"><div class="row-title"><b>${esc(p.code)}</b> · ${promoWhat(p)}${promoDead(p) ? ` · <span class="muted">${t('promoOff')}</span>` : ''}</div>
           <div class="row-sub">${esc(promoSub(p))}</div></div></button>`).join('')
       : `<div class="kv"><span class="muted">${t('promoNone')}</span></div>`;
@@ -1386,7 +1403,7 @@ export function installAdmin(ctx) {
   function editPromo(p) {
     S.pedit = p
       ? { ...p, value: String(p.value), min_total: p.min_total ? String(p.min_total) : '', max_uses: p.max_uses ? String(p.max_uses) : '', until: p.until || '' }
-      : { code: '', kind: 'percent', value: '10', min_total: '', max_uses: '', until: '', once_per_user: true, active: true };
+      : { code: '', kind: 'percent', value: '10', min_total: '', max_uses: '', until: '', once_per_user: true, active: true, many: false, count: '20', name: '' };
     go('adm_promo', { code: p?.code ?? null });
   }
   A['adm-promo'] = (d) => editPromo(S.adm.mkt.promos.find((p) => p.code === d.code));
@@ -1394,13 +1411,18 @@ export function installAdmin(ctx) {
     title: (r) => (r.code ? r.code : t('promoNew')),
     html(r) {
       const p = S.pedit;
+      const many = (v, label, sub) => `<button class="opt${p.many === v ? ' on' : ''}" data-act="promo-many" data-v="${v ? 1 : 0}" role="radio" aria-checked="${p.many === v}"><div class="o-main">${label}<div class="o-sub">${sub}</div></div><span class="o-check">${p.many === v ? icon.check : ''}</span></button>`;
       const kind = (v, label) => `<button class="opt${p.kind === v ? ' on' : ''}" data-act="promo-kind" data-v="${v}" role="radio" aria-checked="${p.kind === v}"><div class="o-main">${label}</div><span class="o-check">${p.kind === v ? icon.check : ''}</span></button>`;
       return `<h1 class="page-title">${r.code ? esc(r.code) : t('promoNew')}</h1>
-        <div class="sec">
+        ${r.code ? '' : `<div class="sec" role="radiogroup">${many(false, t('promoOne'), t('promoOneSub'))}${many(true, t('promoMany'), t('promoManySub'))}</div>`}
+        <div class="sec"${r.code ? '' : ' style="margin-top:12px"'}>
           ${r.code ? `<div class="kv"><span>${t('promoCode')}</span><span><b>${esc(p.code)}</b></span></div>`
-            : field(t('promoCode'), 'pedit.code', p.code, `maxlength="20" autocapitalize="characters" autocomplete="off" placeholder="NEWYEAR"`)}
+            : p.many ? field(t('batchCount', LIMITS.promoBatch), 'pedit.count', p.count, 'inputmode="numeric" maxlength="3"')
+              + field(t('batchName'), 'pedit.name', p.name, `maxlength="40" autocomplete="off" placeholder="${esc(t('batchNamePh'))}"`)
+              : `<label class="field gen"><span>${t('promoCode')}</span><input class="in" data-bind="pedit.code" value="${esc(p.code)}" maxlength="20" autocapitalize="characters" autocomplete="off" placeholder="NEWYEAR">
+                <button type="button" class="link-btn" data-act="promo-gen">${t('promoGen')}</button></label>`}
         </div>
-        <div class="sec-f">${r.code ? t('promoUsedN', p.used || 0) : t('promoCodeHint')}</div>
+        <div class="sec-f">${r.code ? t('promoUsedN', p.used || 0) : p.many ? t('batchHint') : t('promoCodeHint')}</div>
         <div class="sec-h">${t('discount')}</div>
         <div class="sec" role="radiogroup">${kind('percent', t('promoPercent'))}${kind('amount', `${t('promoAmount')}, ${t('cur')}`)}</div>
         <div class="sec" style="margin-top:12px">
@@ -1409,15 +1431,74 @@ export function installAdmin(ctx) {
         </div>
         <div class="sec-h">${t('promoLimits')}</div>
         <div class="sec">
-          ${field(t('promoMaxUses'), 'pedit.max_uses', p.max_uses, `inputmode="numeric" placeholder="${esc(t('unlimited'))}" maxlength="6"`)}
+          ${p.many ? '' : field(t('promoMaxUses'), 'pedit.max_uses', p.max_uses, `inputmode="numeric" placeholder="${esc(t('unlimited'))}" maxlength="6"`)}
           ${dateField(t('promoUntilLbl'), 'pedit.until', p.until)}
-          ${toggle(t('promoOnceLbl'), 'pedit.once_per_user', p.once_per_user)}
-          ${toggle(t('promoActive'), 'pedit.active', p.active)}
+          ${p.many ? '' : toggle(t('promoOnceLbl'), 'pedit.once_per_user', p.once_per_user) + toggle(t('promoActive'), 'pedit.active', p.active)}
         </div>
         <div class="sec-f">${t('promoLimitsHint')}</div>
         ${r.code ? `<div class="sec" style="margin-top:24px"><button class="opt-row-btn" style="color:var(--destr)" data-act="del-promo">${icon.trash}${t('del')}</button></div>` : ''}`;
     },
-    main: () => ({ text: t('save'), onClick: savePromo, progress: S.saving }),
+    main: () => (S.pedit.many ? { text: t('batchMake'), onClick: saveBatch, progress: S.saving } : { text: t('save'), onClick: savePromo, progress: S.saving }),
+  };
+  A['promo-many'] = (d) => { S.pedit.many = d.v === '1'; TG.haptic.sel(); render(); };
+  A['promo-gen'] = () => { S.pedit.code = newCode(S.adm.data.settings.shop_name); TG.haptic.sel(); render(); };
+  async function saveBatch() {
+    if (S.saving) return;
+    const p = S.pedit;
+    const count = num(p.count);
+    if (count < 1 || count > LIMITS.promoBatch) { TG.haptic.err(); toast(t('batchCountErr')); return; }
+    const value = num(p.value);
+    if (!value || (p.kind === 'percent' && value > 90)) { TG.haptic.err(); toast(t('promoValueErr')); return; }
+    S.saving = true;
+    ctx.updateMain();
+    try {
+      const { promos } = await api.call('admin.promo_batch', {
+        count, name: p.name.trim(), promo: { kind: p.kind, value, min_total: num(p.min_total), until: p.until || null },
+      });
+      S.adm.mkt.promos.unshift(...promos);
+      S.saving = false;
+      TG.haptic.ok();
+      toast(t('batchMade', promos.length));
+      back();
+      go('adm_batch', { id: promos[0].batch });
+    } catch (e) { S.saving = false; ctx.updateMain(); fail(e); }
+  }
+
+  A['adm-batch'] = (d) => go('adm_batch', { id: d.id });
+  V.adm_batch = {
+    title: (r) => batchOf(r.id)?.batch_name || t('batchNoName'),
+    html(r) {
+      const b = batchOf(r.id);
+      if (!b) return emptyBlock(icon.x, t('promoNone'), '');
+      const free = b.codes.filter((p) => !promoDead(p));
+      return `<h1 class="page-title">${esc(b.batch_name || t('batchNoName'))}</h1>
+        <div class="sec">
+          <div class="kv"><span>${t('discount')}</span><span><b>${promoWhat(b)}</b></span></div>
+          <div class="kv"><span>${esc(batchSub(b))}</span></div>
+          ${free.length ? `<button class="opt-row-btn" data-act="batch-copy">${icon.copy}${t('batchCopy', free.length)}</button>` : ''}
+        </div>
+        <div class="sec-h">${t('promos')}</div>
+        <div class="sec codes">${b.codes.map((p) => `<button class="row" data-act="code-copy" data-v="${esc(p.code)}">
+          <span class="row-main code">${esc(p.code)}</span><span class="muted">${promoDead(p) ? t(p.used ? 'codeUsed' : 'promoOff') : t('codeFree')}</span></button>`).join('')}</div>
+        <div class="sec-f">${t('batchCodeHint')}</div>
+        <div class="sec" style="margin-top:24px"><button class="opt-row-btn" style="color:var(--destr)" data-act="del-batch">${icon.trash}${t('batchDel')}</button></div>`;
+    },
+  };
+  // No clipboard: show the codes to copy by hand (a Telegram message box holds 256 characters).
+  const copyCodes = async (text, done) => {
+    if (await TG.copyText(text)) { TG.haptic.ok(); toast(done); } else TG.alertBox(text.slice(0, 250));
+  };
+  A['code-copy'] = (d) => copyCodes(d.v, t('codeCopied', d.v));
+  A['batch-copy'] = () => copyCodes(batchOf(cur().id).codes.filter((p) => !promoDead(p)).map((p) => p.code).join('\n'), t('copied'));
+  A['del-batch'] = async () => {
+    const { id } = cur();
+    const b = batchOf(id);
+    if (!b || !(await TG.confirmBox(t('batchDelConfirm', b.codes.length)))) return;
+    try {
+      await api.call('admin.delete_batch', { batch: id });
+      S.adm.mkt.promos = S.adm.mkt.promos.filter((p) => p.batch !== id);
+      back();
+    } catch (e) { fail(e); }
   };
   A['promo-kind'] = (d) => { S.pedit.kind = d.v; TG.haptic.sel(); render(); };
   async function savePromo() {

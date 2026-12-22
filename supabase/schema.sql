@@ -290,6 +290,11 @@ alter table public.products add column if not exists model_photos text[] not nul
 -- The levels themselves live in shop_settings.data.gifts.
 alter table public.orders add column if not exists gift jsonb;
 
+-- ---------------------------------------------------------------- v12: a set of one-time promo codes
+-- Codes made together share batch (an id) and batch_name (a note only the shop sees). A code made alone has none.
+alter table public.promos add column if not exists batch text;
+alter table public.promos add column if not exists batch_name text not null default '';
+
 -- Is the shop waiting for the buyer's money? A card transfer can be made at once; Click and Payme are agreed
 -- with the manager, so the time starts when the shop accepts the order. Cash, a paid order, an order with a
 -- receipt to check, one already with the courier and one the shop asked to keep are left alone.

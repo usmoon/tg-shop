@@ -246,6 +246,20 @@ Deno.test('promo codes: both sides refuse the same codes', () => {
   }
 });
 
+Deno.test('made-up promo codes: the letters of the shop, valid, all different', () => {
+  for (const [name, m] of sides) {
+    const { newCode, newCodes, PROMO_RE, cleanCode } = m as Any;
+    assert(/^NN-[BCDFGHJKMNPQRSTVWXYZ2-9]{4}$/.test(newCode('NO.NAME')), name);
+    assert(/^LIB-.{4}$/.test(newCode('Libos')), name);
+    assert(/^[A-Z2-9]{4}$/.test(newCode('Магазин')), `${name}: no Latin letters in the name`);
+    for (const shop of ['NO.NAME', '', null, 'A B C D E F G', 'Do‘kon']) {
+      const set = newCodes(shop, 100);
+      assertEquals(new Set(set).size, 100, name);
+      assert(set.every((c: string) => PROMO_RE.test(c) && cleanCode(c) === c), `${name} ${shop}`);
+    }
+  }
+});
+
 Deno.test('cleaning: promo codes, carts, categories with size charts, reminder hours', () => {
   const raw = { code: ' new year-2027 ', kind: 'percent', value: '150', min_total: '200 000', max_uses: '0', until: 'soon', active: true };
   const p = { name_uz: 'Futbolka', name_ru: 'Футболки', size_chart: '  O‘lcham / Размер | Ko‘krak / Грудь \r\n\r\n S | 90 \n M | 96 ' };

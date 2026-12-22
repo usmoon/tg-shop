@@ -15,7 +15,7 @@ export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
-  receipts: 5, gifts: 5,
+  receipts: 5, gifts: 5, promoBatch: 100, promos: 900,
 };
 export const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
@@ -365,6 +365,20 @@ export function cleanPromo(p) {
     until: /^\d{4}-\d{2}-\d{2}$/.test(String(p.until || '')) ? String(p.until) : null,
     active: p.active !== false,
   };
+}
+// A made-up code: the shop's letters and random characters. No vowels, so no accidental words, and none of the
+// look-alikes 0/O and 1/I/L. A code for one person is longer, so it cannot be guessed.
+const CODE_CHARS = 'BCDFGHJKMNPQRSTVWXYZ23456789';
+export function newCode(shop, len = 4) {
+  const words = String(shop ?? '').toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
+  const pre = words.length > 1 ? words.map((w) => w[0]).join('').slice(0, 4) : (words[0] || '').slice(0, 3);
+  const tail = Array.from(crypto.getRandomValues(new Uint32Array(len)), (x) => CODE_CHARS[x % CODE_CHARS.length]).join('');
+  return pre ? `${pre}-${tail}` : tail;
+}
+export function newCodes(shop, count) {
+  const set = new Set();
+  while (set.size < count) set.add(newCode(shop, 6));
+  return [...set];
 }
 // '' when the code works for this sum of goods, otherwise why not ('promo' or 'promo_min').
 export function promoProblem(promo, subtotal, clock = deliveryClock()) {

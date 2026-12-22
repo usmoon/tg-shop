@@ -85,7 +85,7 @@ function errText(e) {
     bad_id: 'badId', is_owner: 'isOwnerErr', bad_amount: 'restockAmount',
     promo: 'promoBad', promo_used: 'promoUsed', promo_min: 'promoMinErr', rated: 'rateAlready', bad_rating: 'rateAlready',
     in_stock: 'waitInStock', news_limit: 'newsLimit', news_busy: 'newsBusy', news_text: 'newsText', news_test: 'newsTestFail',
-    promo_code: 'promoCodeErr', promo_value: 'promoValueErr', promo_exists: 'promoExists', export_send: 'exportFail',
+    promo_code: 'promoCodeErr', promo_value: 'promoValueErr', promo_exists: 'promoExists', promo_limit: 'promoLimitErr', batch_count: 'batchCountErr', export_send: 'exportFail',
     demo_export: 'demoExport', digest_send: 'digestFail', demo_digest: 'demoDigest', zone: 'needZone',
     confirmed: 'cancelLate', paid_order: 'cancelPaid',
     receipt_paid: 'receiptPaid', receipt_limit: 'receiptLimit', image: 'badPhoto', image_size: 'badPhoto',
