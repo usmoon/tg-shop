@@ -15,13 +15,13 @@ export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
-  receipts: 5,
+  receipts: 5, gifts: 5,
 };
 export const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
   'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock', 'zones',
-  'pay_hours',
+  'pay_hours', 'gifts',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
 // Morning summary for the owners: the Tashkent hour it comes at (0 = off) and what counts as "running out".
@@ -145,6 +145,8 @@ export function endSale(p, today = deliveryClock().today) {
   if (!p.sale_until || p.sale_until >= today) return p;
   return { ...p, price: p.old_price > p.price ? p.old_price : p.price, old_price: null, sale_until: null };
 }
+// How a thing sits against its label: as usual, runs small, runs large.
+export const FITS = ['', 'small', 'large'];
 export function cleanProduct(p) {
   const price = int(p.price);
   const old = int(p.old_price);
@@ -176,6 +178,8 @@ export function cleanProduct(p) {
     is_new: !!p.is_new,
     track_stock: !!p.track_stock,
     stock: {},
+    fit: sizes.length && FITS.includes(p.fit) ? p.fit : '',
+    model_photos: photos.filter((u) => Array.isArray(p.model_photos) && p.model_photos.includes(u)),
   };
   if (out.track_stock) {
     for (const k of variantKeys(out)) {
@@ -214,6 +218,7 @@ export function cleanSettings(s) {
     else if (k === 'digest_hour') out[k] = DIGEST_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else if (k === 'low_stock') out[k] = LOW_STOCK.includes(Number(s[k])) ? Number(s[k]) : 2;
     else if (k === 'zones') out[k] = cleanZones(s[k]);
+    else if (k === 'gifts') out[k] = cleanGifts(s[k]);
     else if (k === 'pay_hours') out[k] = PAY_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
@@ -262,6 +267,57 @@ export function deliveryCost(settings, method, subtotal, zoneId = null) {
   const freeFrom = int(zone ? zone.free_from : settings.free_from);
   return freeFrom && subtotal >= freeFrom ? 0 : price;
 }
+// ---------- gifts for the sum of an order ----------
+// settings.gifts: levels {id, from, product_id} or {id, from, name_uz, name_ru}, the lowest sum first. A gift is a
+// product without sizes (its first colour in stock) or just a name. One order gets one gift, the highest level it has
+// reached. The sum is the same as for free delivery: the goods after the promo code. A level whose product is sold
+// out, hidden or deleted is left out, so nobody is promised what the shop does not have.
+export function cleanGifts(list) {
+  const out = [];
+  for (const g of (Array.isArray(list) ? list : []).slice(0, LIMITS.gifts)) {
+    if (!g || typeof g !== 'object') continue;
+    const from = int(g.from);
+    const product_id = int(g.product_id) || null;
+    const name_uz = product_id ? '' : str(g.name_uz, 60) || str(g.name_ru, 60);
+    const name_ru = product_id ? '' : str(g.name_ru, 60) || name_uz;
+    if (!from || (!product_id && !name_uz) || out.some((x) => x.from === from)) continue;
+    let id = /^[a-z0-9]{1,12}$/.test(String(g.id ?? '')) ? String(g.id) : '';
+    if (!id || out.some((x) => x.id === id)) {
+      let n = out.length + 1;
+      while (out.some((x) => x.id === `g${n}`)) n += 1;
+      id = `g${n}`;
+    }
+    out.push({ id, from, product_id, name_uz, name_ru });
+  }
+  return out.sort((a, b) => a.from - b.from);
+}
+export const giftsOf = (settings) => (Array.isArray(settings?.gifts) ? settings.gifts : []);
+// What this level gives right now, or null when there is nothing to give. lines: the order, so that a buyer who
+// takes the last piece is not promised one more.
+export function giftItem(g, products, lines = []) {
+  if (!g.product_id) {
+    return { id: g.id, from: g.from, name_uz: g.name_uz, name_ru: g.name_ru, product_id: null, color: null, key: '|', tracked: false, photo: null };
+  }
+  const p = products.find((x) => x.id === g.product_id);
+  if (!p || p.sizes?.length) return null;
+  const left = (hex) => variantQty(p, hex, null)
+    - lines.filter((l) => l.id === p.id && (l.color?.hex || '') === (hex || '')).reduce((a, l) => a + l.qty, 0);
+  const color = p.colors?.length ? p.colors.find((c) => left(c.hex) > 0) : null;
+  if (p.colors?.length ? !color : left(null) < 1) return null;
+  return {
+    id: g.id, from: g.from, name_uz: p.name_uz, name_ru: p.name_ru, product_id: p.id,
+    color: color ? { hex: color.hex, name_uz: color.name_uz, name_ru: color.name_ru } : null,
+    key: vkey(color?.hex, null), tracked: !!p.track_stock, photo: photosFor(p, color?.hex)[0] || null,
+  };
+}
+export function giftFor(settings, products, sum, lines = []) {
+  for (const g of [...giftsOf(settings)].reverse()) {
+    const item = sum >= g.from ? giftItem(g, products, lines) : null;
+    if (item) return item;
+  }
+  return null;
+}
+
 export function paymentsFor(settings) {
   return PAYMENTS.filter((m) => m === 'cash' || (m === 'card' && settings.card_number)
     || (m === 'click' && settings.pay_click !== false) || (m === 'payme' && settings.pay_payme !== false));
@@ -387,6 +443,9 @@ export function buildOrder(products, settings, body, clock = deliveryClock(), pr
   }
   const discount = code ? promoDiscount(promo, subtotal) : 0;
   const delivery_price = deliveryCost(settings, delivery, subtotal - discount, zone?.id);
+  const gift = giftFor(settings, products, subtotal - discount, lines);
+  // The gift the buyer saw. It may have run out, or the shop may have changed the gifts.
+  if (body.gift !== undefined && (body.gift || null) !== (gift?.id || null)) throw new Error('stale');
   return {
     lang: body.lang === 'ru' ? 'ru' : 'uz',
     nonce: /^[\w-]{8,64}$/.test(String(body.nonce || '')) ? String(body.nonce) : null,
@@ -394,7 +453,7 @@ export function buildOrder(products, settings, body, clock = deliveryClock(), pr
     delivery_date: withSlot ? c.date : null, delivery_slot: withSlot ? c.slot : '',
     contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
     items: lines, subtotal, delivery_price, total: subtotal - discount + delivery_price, status: 'new',
-    promo_code: code || null, discount,
+    promo_code: code || null, discount, gift,
     zone: zone ? { id: zone.id, name_uz: zone.name_uz, name_ru: zone.name_ru, slots: zone.slots, days_min: zone.days_min, days_max: zone.days_max } : null,
   };
 }
@@ -480,4 +539,80 @@ export function applyFilter(ps, f) {
   return out.map((p, i) => [p, i])
     .sort(([a, i], [b, j]) => Number(available(b)) - Number(available(a)) || (by ? by(a, b) : 0) || i - j)
     .map(([p]) => p);
+}
+
+// ---------- size hint (storefront only) ----------
+const CHAIN = ['XXS', 'XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL', '4XL', '5XL'];
+const ALIAS = { '2XL': 'XXL', '3XL': 'XXXL' };
+// The size next to this one: letters by the usual row, numbers only by the product's own sizes and not further than 2
+// (jeans 30 → 32, shoes 40 → 41). '' when there is no such size ("44–46", "one size").
+function nextSize(p, size, step) {
+  const s = String(size).toUpperCase();
+  const i = CHAIN.indexOf(ALIAS[s] || s);
+  if (i >= 0) {
+    const to = CHAIN[i + step];
+    if (!to) return '';
+    return (p.sizes || []).find((x) => { const u = String(x).toUpperCase(); return (ALIAS[u] || u) === to; }) || to;
+  }
+  const n = (x) => (/^\d+([.,]\d+)?$/.test(String(x)) ? parseFloat(String(x).replace(',', '.')) : NaN);
+  const from = n(size);
+  if (!Number.isFinite(from)) return '';
+  const near = (p.sizes || []).filter((x) => (step > 0 ? n(x) > from && n(x) - from <= 2 : n(x) < from && from - n(x) <= 2))
+    .sort((a, b) => Math.abs(n(a) - from) - Math.abs(n(b) - from));
+  return near[0] ? String(near[0]) : '';
+}
+// What to tell about the size: null for a thing that sits as usual, else { fit, usual, take }: "if you usually wear
+// `usual`, take `take`". With a chosen size `take` is that size; without one it is a middle size on sale.
+// usual and take are '' when the neighbour is not known: then "take one size up / down" is all that can be said.
+export function fitHint(p, size = '') {
+  if (!p?.sizes?.length || !['small', 'large'].includes(p.fit)) return null;
+  const step = p.fit === 'small' ? -1 : 1; // from the size on the label to the size it feels like
+  const pair = (take) => ({ fit: p.fit, usual: nextSize(p, take, step), take: String(take) });
+  if (size) {
+    const x = pair(size);
+    return x.usual ? x : { fit: p.fit, usual: '', take: '' };
+  }
+  const hexes = p.colors?.length ? p.colors.map((c) => c.hex) : [null];
+  const pairs = [...p.sizes].sort(compareSizes).map(pair).filter((x) => x.usual);
+  const known = pairs.filter((x) => p.sizes.map(String).includes(x.usual));
+  const onSale = (list) => list.filter((x) => hexes.some((hex) => variantQty(p, hex, x.take) > 0));
+  const list = [onSale(known), known, onSale(pairs), pairs].find((x) => x.length) || [];
+  return list[Math.floor((list.length - 1) / 2)] || { fit: p.fit, usual: '', take: '' };
+}
+
+// ---------- the photo on a catalogue card (storefront only) ----------
+// mode 'item': the thing itself, 'model': the thing on a person. Without such a photo the first one is shown.
+export function cardPhoto(p, hex = '', mode = 'item') {
+  const list = photosFor(p, hex);
+  const worn = p?.model_photos || [];
+  const fits = (u) => worn.includes(u) === (mode === 'model');
+  return list.find(fits) || list[0] || '';
+}
+// The switch makes sense only when some product has both kinds of photos.
+export const hasBothPhotos = (ps) => ps.some((p) => {
+  const n = (p.photos || []).filter((u) => (p.model_photos || []).includes(u)).length;
+  return n > 0 && n < p.photos.length;
+});
+
+// ---------- "add to the order" (storefront only) ----------
+// What to offer next to a cart: first what is bought together with its things, then other categories in turn, cheaper
+// things first (an addition should not cost more than the order itself), then the same categories.
+export function addOns(products, cart, together = {}, max = 8) {
+  const inCart = new Set(cart.map((i) => i.id));
+  const have = products.filter((p) => inCart.has(p.id));
+  const cats = new Set(have.map((p) => p.category_id));
+  const can = products.filter((p) => !inCart.has(p.id) && available(p));
+  const out = [];
+  const put = (p) => { if (p && out.length < max && !out.includes(p)) out.push(p); };
+  const votes = new Map();
+  for (const p of have) (together[p.id] || []).forEach((id, i) => votes.set(id, (votes.get(id) || 0) + 10 - i));
+  [...votes].sort((a, b) => b[1] - a[1]).slice(0, Math.ceil(max / 2)).forEach(([id]) => put(can.find((p) => p.id === id)));
+  const inTurn = (list) => {
+    const groups = new Map();
+    for (const p of [...list].sort((a, b) => a.price - b.price)) groups.set(p.category_id, [...(groups.get(p.category_id) || []), p]);
+    for (let i = 0; out.length < max && [...groups.values()].some((g) => g[i]); i += 1) for (const g of groups.values()) put(g[i]);
+  };
+  inTurn(can.filter((p) => !cats.has(p.category_id)));
+  inTurn(can.filter((p) => cats.has(p.category_id)));
+  return out;
 }

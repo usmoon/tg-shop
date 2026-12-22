@@ -668,3 +668,66 @@ Deno.test('the pay term functions are closed to the public key', async () => {
     await db.exec('reset role');
   }
 });
+
+// ---------------------------------------------------------------- v11
+const giftOf = (p: any, key: string, extra: Record<string, unknown> = {}) =>
+  ({ id: 'g1', from: 50000, name_uz: p.name_uz, name_ru: p.name_ru, product_id: p.id, color: null, key, tracked: p.track_stock, photo: null, ...extra });
+
+Deno.test('a gift takes its own piece and gives it back once; the sums and reports do not count it', async () => {
+  const db = await freshDb();
+  const p = await product(db, {});
+  const scarf = await product(db, { name_ru: 'Шарф', price: 70000, sizes: [], colors: [], stock: { '|': 1 } });
+  const r = await rpc(db, 'shop_place_order', order(7, [line(p, '#111111|M')], { gift: giftOf(scarf, '|') }));
+  assertEquals([r.order.gift.name_ru, r.order.items.length, r.order.total], ['Шарф', 1, 100000]);
+  assertEquals(r.stock.map((m: any) => [m.id, m.before, m.after]), [[p.id, 2, 1], [scarf.id, 1, 0]], 'the owner hears that it has run out');
+  assertEquals((await stockOf(db, scarf.id))['|'], 0);
+  const report = await rpc(db, 'shop_report', null);
+  assertEquals([report.items, report.top.length, report.revenue], [1, 1, 100000]);
+  assertEquals(await rpc(db, 'shop_bought_together'), {});
+
+  // The last scarf is gone: the next order with it is refused as a whole.
+  await assertRejects(() => rpc(db, 'shop_place_order', order(8, [line(p, '#111111|M')], { gift: giftOf(scarf, '|') })), Error, 'stale');
+  assertEquals((await stockOf(db, p.id))['#111111|M'], 1);
+
+  await rpc(db, 'shop_cancel_by_buyer', r.order.id, 7);
+  await rpc(db, 'shop_set_status', r.order.id, null, 'canceled');
+  assertEquals([(await stockOf(db, scarf.id))['|'], (await stockOf(db, p.id))['#111111|M']], [1, 2], 'back once');
+});
+
+Deno.test('a gift: just a name, a product without counted stock, the same product bought and given', async () => {
+  const db = await freshDb();
+  const p = await product(db, {});
+  const text = { id: 'g1', from: 50000, name_uz: 'Paypoq', name_ru: 'Носки', product_id: null, color: null, key: '|', tracked: false, photo: null };
+  const a = await rpc(db, 'shop_place_order', order(1, [line(p, '#111111|M')], { gift: text }));
+  assertEquals([a.order.gift, a.stock.length], [text, 1]);
+  await rpc(db, 'shop_set_status', a.order.id, 'new', 'canceled');
+  assertEquals(await stockOf(db, p.id), { '#111111|M': 2, '#111111|L': 1 });
+  assertEquals((await rpc(db, 'shop_place_order', order(1, [line(p, '#111111|M')], { gift: null }))).order.gift, null);
+
+  const cap = await product(db, { sizes: [], colors: [], track_stock: false, stock: {} });
+  assertEquals((await rpc(db, 'shop_place_order', order(2, [line(p, '#111111|M')], { gift: giftOf(cap, '|') }))).order.gift.product_id, cap.id);
+  await db.query('update public.products set in_stock = false where id = $1', [cap.id]);
+  await assertRejects(() => rpc(db, 'shop_place_order', order(3, [line(p, '#111111|L')], { gift: giftOf(cap, '|') })), Error, 'stale');
+  await db.query('update public.products set in_stock = true, visible = false where id = $1', [cap.id]);
+  await assertRejects(() => rpc(db, 'shop_place_order', order(3, [line(p, '#111111|L')], { gift: giftOf(cap, '|') })), Error, 'stale');
+
+  const scarf = await product(db, { sizes: [], colors: [], stock: { '|': 3 } });
+  const both = await rpc(db, 'shop_place_order', order(4, [line(scarf, '|', 2)], { gift: giftOf(scarf, '|') }));
+  assertEquals(both.stock.map((m: any) => [m.before, m.after]), [[3, 1], [1, 0]]);
+  await rpc(db, 'shop_set_status', both.order.id, null, 'canceled');
+  assertEquals((await stockOf(db, scarf.id))['|'], 3);
+});
+
+Deno.test('size hint and photos on a model are saved; an older editor leaves them as they are', async () => {
+  const db = await freshDb();
+  const plain = await product(db, {});
+  assertEquals([plain.fit, plain.model_photos], ['', []]);
+  const p = await product(db, { photos: ['https://x/1.jpg', 'https://x/2.jpg'], fit: 'small', model_photos: ['https://x/2.jpg'] });
+  assertEquals([p.fit, p.model_photos], ['small', ['https://x/2.jpg']]);
+  const { fit: _f, model_photos: _m, ...old } = p;
+  const kept = (await rpc(db, 'shop_save_product', p.id, { ...old, price: 90000 }, p.stock)).product;
+  assertEquals([kept.price, kept.fit, kept.model_photos], [90000, 'small', ['https://x/2.jpg']]);
+  const off = (await rpc(db, 'shop_save_product', p.id, { ...p, fit: '', model_photos: [] }, p.stock)).product;
+  assertEquals([off.fit, off.model_photos], ['', []]);
+  await assertRejects(() => rpc(db, 'shop_save_product', p.id, { ...p, fit: 'huge' }, p.stock), Error, 'products_fit_check');
+});

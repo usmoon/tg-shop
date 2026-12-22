@@ -278,6 +278,18 @@ alter table public.orders add column if not exists pay_hold boolean not null def
 create index if not exists orders_pay_due_idx on public.orders (pay_due) where pay_due is not null;
 update public.shop_settings set data = data || '{"pay_hours": 24}'::jsonb where id = 1 and not data ? 'pay_hours';
 
+-- ---------------------------------------------------------------- v11: size hint, photos on a model, gifts
+-- fit: how the thing sits against its label: '' as usual, 'small' (take one size up), 'large' (one size down).
+alter table public.products add column if not exists fit text not null default '';
+alter table public.products drop constraint if exists products_fit_check;
+alter table public.products add constraint products_fit_check check (fit in ('', 'small', 'large'));
+-- Which of the photos show the thing on a person (the catalogue can be switched to them).
+alter table public.products add column if not exists model_photos text[] not null default '{}';
+-- The gift that goes with the order: a copy, like the items, but apart from them, so the sums, the sales report and
+-- "bought together" do not count it. {id, from, name_uz, name_ru, product_id, color, key, tracked, photo}.
+-- The levels themselves live in shop_settings.data.gifts.
+alter table public.orders add column if not exists gift jsonb;
+
 -- Is the shop waiting for the buyer's money? A card transfer can be made at once; Click and Payme are agreed
 -- with the manager, so the time starts when the shop accepts the order. Cash, a paid order, an order with a
 -- receipt to check, one already with the courier and one the shop asked to keep are left alone.
@@ -336,6 +348,7 @@ declare
   it jsonb; p public.products; k text; n int; q int;
   saved public.orders; moved jsonb := '[]';
   pr public.promos; disc int := 0; sub int := (o->>'subtotal')::int;
+  g jsonb := nullif(o->'gift', 'null'::jsonb);
 begin
   perform pg_advisory_xact_lock(uid);
   if o->>'nonce' is not null then
@@ -347,7 +360,8 @@ begin
     raise exception 'too_many_open';
   end if;
   perform 1 from public.products
-   where id in (select (x->>'id')::bigint from jsonb_array_elements(o->'items') x) order by id for update;
+   where id in (select (x->>'id')::bigint from jsonb_array_elements(o->'items') x) or id = (g->>'product_id')::bigint
+   order by id for update;
   for it in select value from jsonb_array_elements(o->'items') loop
     select * into p from public.products where id = (it->>'id')::bigint;
     if not found or not p.visible or p.price <> (it->>'price')::int
@@ -366,6 +380,21 @@ begin
       raise exception 'unavailable';
     end if;
   end loop;
+  -- The gift takes its piece too. If the last one has just gone, the buyer looks at the cart again.
+  if g->>'product_id' is not null then
+    select * into p from public.products where id = (g->>'product_id')::bigint;
+    if not found or not p.visible or p.track_stock <> coalesce((g->>'tracked')::boolean, false) then raise exception 'stale'; end if;
+    if p.track_stock then
+      k := g->>'key';
+      q := coalesce((p.stock->>k)::int, -1);
+      if q < 1 then raise exception 'stale'; end if;
+      update public.products set stock = jsonb_set(stock, array[k], to_jsonb(q - 1)), version = version + 1, updated_at = now()
+       where id = p.id;
+      moved := moved || jsonb_build_object('id', p.id, 'key', k, 'before', q, 'after', q - 1);
+    elsif not p.in_stock then
+      raise exception 'stale';
+    end if;
+  end if;
   -- Promo code: still active, not used up, not used before by this buyer; the discount must match.
   if coalesce(o->>'promo_code', '') <> '' then
     select * into pr from public.promos where code = o->>'promo_code' for update;
@@ -385,12 +414,12 @@ begin
     raise exception 'stale';
   end if;
   insert into public.orders (tg_user_id, tg_username, nonce, lang, customer_name, phone, delivery, address, comment, payment,
-      items, subtotal, delivery_price, total, delivery_date, delivery_slot, contact_method, location, promo_code, discount, zone)
+      items, subtotal, delivery_price, total, delivery_date, delivery_slot, contact_method, location, promo_code, discount, zone, gift)
   values (uid, o->>'tg_username', o->>'nonce', coalesce(o->>'lang', 'uz'), o->>'customer_name', o->>'phone', o->>'delivery',
       coalesce(o->>'address', ''), coalesce(o->>'comment', ''), o->>'payment', o->'items',
       (o->>'subtotal')::int, (o->>'delivery_price')::int, (o->>'total')::int,
       nullif(o->>'delivery_date', '')::date, coalesce(o->>'delivery_slot', ''), coalesce(o->>'contact_method', 'phone'),
-      nullif(o->'location', 'null'::jsonb), nullif(o->>'promo_code', ''), disc, nullif(o->'zone', 'null'::jsonb))
+      nullif(o->'location', 'null'::jsonb), nullif(o->>'promo_code', ''), disc, nullif(o->'zone', 'null'::jsonb), g)
   returning * into saved;
   return jsonb_build_object('order', to_jsonb(saved), 'stock', moved, 'duplicate', false);
 end $$;
@@ -417,7 +446,9 @@ begin
          status_notice = null
    where id = p_id returning * into o;
   if p_to = 'canceled' and not o.stock_returned then
-    for it in select value from jsonb_array_elements(o.items) loop
+    -- the gift goes back the same way as one piece of an item
+    for it in select value from jsonb_array_elements(o.items || case when o.gift->>'product_id' is null then '[]'::jsonb
+                else jsonb_build_array(o.gift || jsonb_build_object('id', o.gift->'product_id', 'qty', 1)) end) loop
       if coalesce((it->>'tracked')::boolean, false) then
         k := it->>'key';
         update public.products
@@ -456,9 +487,10 @@ begin
   r := jsonb_populate_record(null::public.products, p);
   if p_id is null then
     insert into public.products (category_id, name_uz, name_ru, desc_uz, desc_ru, price, old_price, sale_until, sizes, colors, photos,
-        in_stock, visible, is_new, track_stock, stock)
+        in_stock, visible, is_new, track_stock, stock, fit, model_photos)
     values (r.category_id, r.name_uz, r.name_ru, r.desc_uz, r.desc_ru, r.price, r.old_price, r.sale_until, r.sizes, r.colors, r.photos,
-        r.in_stock, r.visible, r.is_new, r.track_stock, coalesce(r.stock, '{}'))
+        r.in_stock, r.visible, r.is_new, r.track_stock, coalesce(r.stock, '{}'),
+        coalesce(r.fit, ''), coalesce(r.model_photos, '{}'))
     returning * into saved;
     return jsonb_build_object('product', to_jsonb(saved), 'before', '{}'::jsonb);
   end if;
@@ -472,6 +504,7 @@ begin
      set category_id = r.category_id, name_uz = r.name_uz, name_ru = r.name_ru, desc_uz = r.desc_uz, desc_ru = r.desc_ru,
          price = r.price, old_price = r.old_price, sale_until = r.sale_until, sizes = r.sizes, colors = r.colors, photos = r.photos,
          in_stock = r.in_stock, visible = r.visible, is_new = r.is_new, track_stock = r.track_stock,
+         fit = coalesce(r.fit, old.fit), model_photos = coalesce(r.model_photos, old.model_photos), -- absent: an editor from before v11
          stock = merged, version = version + 1, updated_at = now()
    where id = p_id returning * into saved;
   return jsonb_build_object('product', to_jsonb(saved), 'before', old.stock);

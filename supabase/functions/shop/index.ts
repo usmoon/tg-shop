@@ -76,7 +76,7 @@ const TX = {
     paid: '💰 To‘langan', unpaid: 'To‘lanmagan',
     contact: { phone: 'Aloqa: qo‘ng‘iroq', telegram: 'Aloqa: Telegramda yozish' },
     when: 'Vaqt', map: 'Xaritada',
-    goods: 'Mahsulotlar', delivery: 'Yetkazib berish', free: 'bepul', total: 'Jami',
+    goods: 'Mahsulotlar', delivery: 'Yetkazib berish', free: 'bepul', total: 'Jami', gift: 'Sovg‘a',
     replyHint: 'Xaridorga yozish uchun shu xabarga javob (reply) qiling.',
     btn: { accepted: '✅ Qabul qilish', shipping: '🚚 Kuryerga topshirish', done: '📦 Yetkazildi', canceled: '❌ Bekor qilish' },
     buyerNew: (id: number, total: string) =>
@@ -187,7 +187,7 @@ const TX = {
     paid: '💰 Оплачен', unpaid: 'Не оплачен',
     contact: { phone: 'Связь: позвонить', telegram: 'Связь: написать в Telegram' },
     when: 'Время', map: 'На карте',
-    goods: 'Товары', delivery: 'Доставка', free: 'бесплатно', total: 'Итого',
+    goods: 'Товары', delivery: 'Доставка', free: 'бесплатно', total: 'Итого', gift: 'Подарок',
     replyHint: 'Чтобы написать покупателю, ответьте (reply) на это сообщение.',
     btn: { accepted: '✅ Принять', shipping: '🚚 Передать курьеру', done: '📦 Доставлен', canceled: '❌ Отменить' },
     buyerNew: (id: number, total: string) =>
@@ -296,13 +296,13 @@ export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
-  receipts: 5,
+  receipts: 5, gifts: 5,
 };
 const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
   'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock', 'zones',
-  'pay_hours',
+  'pay_hours', 'gifts',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
 export const DIGEST_HOURS = [0, 8, 9, 10, 12];
@@ -378,6 +378,7 @@ export function cleanDay(v: unknown) {
   const ms = /^\d{4}-\d{2}-\d{2}$/.test(d) ? Date.parse(`${d}T00:00:00Z`) : NaN;
   return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === d ? d : null;
 }
+export const FITS = ['', 'small', 'large']; // as usual, runs small, runs large
 export function cleanProduct(p: Row) {
   const price = int(p.price);
   const old = int(p.old_price);
@@ -410,6 +411,8 @@ export function cleanProduct(p: Row) {
     is_new: !!p.is_new,
     track_stock: !!p.track_stock,
     stock: {},
+    fit: sizes.length && FITS.includes(p.fit) ? p.fit : '',
+    model_photos: photos.filter((u) => Array.isArray(p.model_photos) && p.model_photos.includes(u)),
   };
   if (out.track_stock) {
     for (const k of variantKeys(out)) {
@@ -435,6 +438,7 @@ export function cleanSettings(s: Row) {
     else if (k === 'digest_hour') out[k] = DIGEST_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else if (k === 'low_stock') out[k] = LOW_STOCK.includes(Number(s[k])) ? Number(s[k]) : 2;
     else if (k === 'zones') out[k] = cleanZones(s[k]);
+    else if (k === 'gifts') out[k] = cleanGifts(s[k]);
     else if (k === 'pay_hours') out[k] = PAY_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
@@ -477,6 +481,52 @@ export function deliveryCost(s: Row, method: string, subtotal: number, zoneId: u
   const freeFrom = int(zone ? zone.free_from : s.free_from);
   return freeFrom && subtotal >= freeFrom ? 0 : price;
 }
+// Gifts for the sum of an order (see js/shared.js): a product without sizes or just a name; one gift per order,
+// the highest level reached; a level whose product is sold out, hidden or deleted is left out.
+export function cleanGifts(list: unknown) {
+  const out: Row[] = [];
+  for (const g of (Array.isArray(list) ? list : []).slice(0, LIMITS.gifts) as Row[]) {
+    if (!g || typeof g !== 'object') continue;
+    const from = int(g.from);
+    const product_id = int(g.product_id) || null;
+    const name_uz = product_id ? '' : str(g.name_uz, 60) || str(g.name_ru, 60);
+    const name_ru = product_id ? '' : str(g.name_ru, 60) || name_uz;
+    if (!from || (!product_id && !name_uz) || out.some((x) => x.from === from)) continue;
+    let id = /^[a-z0-9]{1,12}$/.test(String(g.id ?? '')) ? String(g.id) : '';
+    if (!id || out.some((x) => x.id === id)) {
+      let n = out.length + 1;
+      while (out.some((x) => x.id === `g${n}`)) n += 1;
+      id = `g${n}`;
+    }
+    out.push({ id, from, product_id, name_uz, name_ru });
+  }
+  return out.sort((a, b) => a.from - b.from);
+}
+export const giftsOf = (s: Row): Row[] => (Array.isArray(s?.gifts) ? s.gifts : []);
+export function giftItem(g: Row, products: Row[], lines: Row[] = []): Row | null {
+  if (!g.product_id) {
+    return { id: g.id, from: g.from, name_uz: g.name_uz, name_ru: g.name_ru, product_id: null, color: null, key: '|', tracked: false, photo: null };
+  }
+  const p = products.find((x) => x.id === g.product_id);
+  if (!p || p.sizes?.length) return null;
+  const left = (hex: string | null) => variantQty(p, hex, null)
+    - lines.filter((l) => l.id === p.id && (l.color?.hex || '') === (hex || '')).reduce((a, l) => a + l.qty, 0);
+  const color = p.colors?.length ? p.colors.find((c: Row) => left(c.hex) > 0) : null;
+  if (p.colors?.length ? !color : left(null) < 1) return null;
+  return {
+    id: g.id, from: g.from, name_uz: p.name_uz, name_ru: p.name_ru, product_id: p.id,
+    color: color ? { hex: color.hex, name_uz: color.name_uz, name_ru: color.name_ru } : null,
+    key: vkey(color?.hex, null), tracked: !!p.track_stock, photo: photosFor(p, color?.hex)[0] || null,
+  };
+}
+export function giftFor(s: Row, products: Row[], sum: number, lines: Row[] = []): Row | null {
+  for (const g of [...giftsOf(s)].reverse()) {
+    const item = sum >= g.from ? giftItem(g, products, lines) : null;
+    if (item) return item;
+  }
+  return null;
+}
+
 export function paymentsFor(s: Row) {
   return PAYMENTS.filter((m) => m === 'cash' || (m === 'card' && s.card_number)
     || (m === 'click' && s.pay_click !== false) || (m === 'payme' && s.pay_payme !== false));
@@ -582,6 +632,9 @@ export function buildOrder(products: Row[], settings: Row, body: Row, clock = de
   }
   const discount = code ? promoDiscount(promo, subtotal) : 0;
   const delivery_price = deliveryCost(settings, delivery, subtotal - discount, zone?.id);
+  const gift = giftFor(settings, products, subtotal - discount, lines);
+  // The gift the buyer saw. It may have run out, or the shop may have changed the gifts.
+  if (body.gift !== undefined && (body.gift || null) !== (gift?.id || null)) throw new Fail('stale', 409);
   return {
     lang: body.lang === 'ru' ? 'ru' : 'uz',
     nonce: /^[\w-]{8,64}$/.test(String(body.nonce || '')) ? String(body.nonce) : null,
@@ -589,7 +642,7 @@ export function buildOrder(products: Row[], settings: Row, body: Row, clock = de
     delivery_date: withSlot ? c.date : null, delivery_slot: withSlot ? c.slot : '',
     contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
     items: lines, subtotal, delivery_price, total: subtotal - discount + delivery_price, status: 'new',
-    promo_code: code || null, discount,
+    promo_code: code || null, discount, gift,
     zone: zone ? { id: zone.id, name_uz: zone.name_uz, name_ru: zone.name_ru, slots: zone.slots, days_min: zone.days_min, days_max: zone.days_max } : null,
   };
 }
@@ -747,6 +800,12 @@ const pick = (row: Row, field: string, l: Lang) => row?.[`${field}_${l}`] || row
 const zoneTerm = (o: Row, l: Lang) =>
   (o.delivery === 'courier' && o.zone && !o.zone.slots && o.zone.days_max
     ? tx(l).days(Number(o.zone.days_min) || 1, Number(o.zone.days_max)) : '');
+// "🎁 Подарок: Перчатки (Чёрный)"; '' for an order without a gift.
+const giftName = (o: Row, l: Lang) => {
+  const c = o.gift?.color ? pick(o.gift.color, 'name', l) : '';
+  return o.gift ? `${pick(o.gift, 'name', l)}${c ? ` (${c})` : ''}` : '';
+};
+const giftLine = (o: Row, l: Lang) => (o.gift ? `🎁 ${tx(l).gift}: ${h(giftName(o, l))}` : '');
 // Price, sizes and colours of a product, for a channel post or a shared card.
 export function productFacts(p: Row, l: Lang) {
   const T = tx(l);
@@ -797,6 +856,7 @@ export function orderText(o: Row, l: Lang, fresh = false) {
     o.status === 'shipping' && o.courier ? `🛵 ${T.courier}: ${h(o.courier.name)} · ${h(o.courier.phone)}` : '',
     '',
     ...items,
+    giftLine(o, l),
     '',
     `${T.goods}: ${fmt(o.subtotal)}`,
     o.discount ? `${T.promo} ${h(o.promo_code)}: −${fmt(o.discount)}` : '',
@@ -830,8 +890,9 @@ export function canceledText(o: Row, l: Lang) {
     o.canceled_by === 'unpaid' ? T.teamUnpaid(o.id) : T.teamCanceled(o.id),
     `👤 ${whoOf(o)}`,
     ...items.map((i) => `• ${h(pick(i, 'name', l))}${i.size ? ` — ${h(i.size)}` : ''} × ${i.qty}`),
+    giftLine(o, l),
     `<b>${T.total}: ${fmt(o.total)} ${T.cur}</b>`,
-    items.some((i) => i.tracked) ? T.stockBack : '',
+    items.some((i) => i.tracked) || o.gift?.tracked ? T.stockBack : '',
   ].filter(Boolean).join('\n');
 }
 async function notifyTeamCanceled(o: Row, s: Row) {
@@ -1308,7 +1369,7 @@ export function ordersXlsx(os: Row[], l: Lang, sales: Row[] = []) {
     const items = (o.items as Row[]).map((i) => {
       const meta = [i.color && pick(i.color, 'name', l), i.size].filter(Boolean).join(', ');
       return `${pick(i, 'name', l)}${meta ? ` (${meta})` : ''} × ${i.qty}`;
-    }).join('; ');
+    }).concat(o.gift ? `${T.gift}: ${giftName(o, l)}` : []).join('; ');
     rows.push([
       o.id, tashkentTime(o.created_at), T.st[o.status as keyof typeof T.st] ?? o.status, o.paid ? T.yes : T.no,
       o.customer_name, o.phone, o.tg_username ? `@${o.tg_username}` : String(o.tg_user_id),
@@ -1337,6 +1398,7 @@ async function notifyBuyerPaid(o: Row) {
 export function buyerNewText(o: Row, s: Row) {
   const T = tx(o.lang);
   let msg = T.buyerNew(o.id, `${fmt(o.total)} ${T.cur}`);
+  if (o.gift) msg += `\n${giftLine(o, o.lang)}`;
   if (o.delivery_date) msg += T.buyerWhen(`${dmy(o.delivery_date)}, ${o.delivery_slot}`, o.delivery === 'pickup');
   else if (zoneTerm(o, o.lang)) msg += T.buyerTerm(`${h(pick(o.zone, 'name', o.lang))} · ${zoneTerm(o, o.lang)}`);
   if (o.payment === 'card' && s.card_number) msg += T.buyerCard(h(s.card_number), h(s.card_owner));
@@ -1458,7 +1520,9 @@ async function afterStatus(o: Row, s: Row): Promise<Row> {
   await refreshTeamMessages(o, s);
   const notice = await notifyBuyerStatus(o);
   if (o.status === 'canceled') {
-    for (const pid of new Set((o.items as Row[]).filter((i) => i.tracked).map((i) => Number(i.id)))) later(productChanged(pid));
+    const back = (o.items as Row[]).filter((i) => i.tracked).map((i) => Number(i.id));
+    if (o.gift?.tracked) back.push(Number(o.gift.product_id));
+    for (const pid of new Set(back)) later(productChanged(pid));
   }
   return notice ? { ...o, status_notice: notice } : o;
 }
@@ -1604,7 +1668,7 @@ async function onCallback(q: Row) {
 // ---------------------------------------------------------------- mini app API
 const ORDER_FIELDS_BUYER =
   'id, created_at, items, subtotal, delivery_price, total, status, delivery, address, payment, paid, courier, delivery_date, delivery_slot, ' +
-  'contact_method, promo_code, discount, rating, rating_comment, zone, receipt_at, canceled_by, pay_due, pay_hold';
+  'contact_method, promo_code, discount, rating, rating_comment, zone, receipt_at, canceled_by, pay_due, pay_hold, gift';
 const MANAGER_ACTIONS = ['admin.data', 'admin.orders', 'admin.order', 'admin.set_status', 'admin.retry_notice', 'admin.pay_hold'];
 
 async function onAction(user: Row, age: number, b: Row) {
@@ -1710,7 +1774,8 @@ async function onAction(user: Row, age: number, b: Row) {
     await rpc('shop_end_sales', {});
     const s = await getSettings();
     const ids = [...new Set(((b.items ?? []) as Row[]).map((i) => Number(i?.id)).filter(Boolean))].slice(0, LIMITS.lines);
-    const { data: products, error: pe } = await db.from('products').select('*').in('id', ids.length ? ids : [0]);
+    const giftIds = giftsOf(s).map((g) => Number(g.product_id)).filter(Boolean);
+    const { data: products, error: pe } = await db.from('products').select('*').in('id', ids.length ? [...new Set([...ids, ...giftIds])] : [0]);
     if (pe) throw pe;
     const code = cleanCode(b.customer?.promo);
     const promo = code ? (await db.from('promos').select('*').eq('code', code).maybeSingle()).data : null;
@@ -1719,12 +1784,12 @@ async function onAction(user: Row, age: number, b: Row) {
       o: { ...o, tg_user_id: user.id, tg_username: user.username ?? null, open_limit: role ? 0 : LIMITS.openOrders },
     });
     const saved = r.order as Row;
-    if (r.duplicate) return { id: saved.id, total: saved.total, pay_due: saved.pay_due };
+    if (r.duplicate) return { id: saved.id, total: saved.total, pay_due: saved.pay_due, gift: saved.gift };
     await touchCustomer(user, saved.lang, { cart: [], cart_at: null, blocked: false });
     await notifyTeamNew(saved, s);
     await sendStockAlerts(r.stock ?? [], products ?? [], s);
     await notifyBuyerNew(saved, s);
-    return { id: saved.id, total: saved.total, pay_due: saved.pay_due };
+    return { id: saved.id, total: saved.total, pay_due: saved.pay_due, gift: saved.gift };
   }
 
   if (action === 'my_orders') {
@@ -1863,6 +1928,8 @@ async function onAction(user: Row, age: number, b: Row) {
     }
     case 'admin.save_product': {
       const p = cleanProduct(b.product ?? {});
+      // An editor opened before v11 does not know these fields: keep what is saved.
+      for (const k of ['fit', 'model_photos']) if (b.product?.[k] === undefined) delete p[k];
       // An editor opened before the sale ended must not bring the lower price back for good.
       if (p.sale_until && p.sale_until < deliveryClock().today) throw new Fail('sale_date');
       const id = Number(b.product?.id) || null;

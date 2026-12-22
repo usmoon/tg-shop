@@ -150,3 +150,22 @@ Deno.test('demo: an unpaid order is cancelled after the reminder; a receipt or t
   await demoCall('admin.save_settings', { settings: { ...settings, pay_hours: 0 } });
   assert((await demoCall('admin.orders', { filter: 'all' })).orders.every((o: { pay_due: string | null }) => !o.pay_due));
 });
+
+Deno.test('demo: gifts for the sum, their stock, and the size hint', async () => {
+  const d = await demoCall('admin.data');
+  const hoodie = d.products.find((p: { fit: string }) => p.fit === 'large');
+  assert(hoodie.model_photos.length && hoodie.photos.includes(hoodie.model_photos[0]));
+  const { product: scarf } = await demoCall('admin.save_product', { product: { name_ru: 'Шарф', price: 70000, track_stock: true, stock: { '|': 1 } } });
+  const { product: coat } = await demoCall('admin.save_product', { product: { name_ru: 'Пальто', price: 900000, sizes: ['S', 'M', 'L'], fit: 'small' } });
+  assertEquals([coat.fit, coat.model_photos], ['small', []]);
+  const { settings } = await demoCall('admin.save_settings', { settings: { ...d.settings, gifts: [{ from: 800000, product_id: scarf.id }, { from: 100000, name_ru: 'Носки' }] } });
+  assertEquals(settings.gifts.map((g: { id: string; from: number }) => [g.id, g.from]), [['g2', 100000], ['g1', 800000]]);
+  const buy = (gift: string | null) => demoCall('order', { items: [{ id: coat.id, size: 'M', qty: 1 }], gift, lang: 'ru', nonce: crypto.randomUUID(), customer: customer() });
+  const left = async () => (await demoCall('admin.data')).products.find((p: { id: number }) => p.id === scarf.id).stock['|'];
+  const o = await buy('g1');
+  assertEquals([o.gift.name_ru, await left()], ['Шарф', 0]);
+  await assertRejects(() => buy('g1'), Error, 'stale');
+  assertEquals((await buy('g2')).gift.name_ru, 'Носки');
+  await demoCall('cancel', { id: o.id });
+  assertEquals(await left(), 1);
+});

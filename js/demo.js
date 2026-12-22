@@ -25,7 +25,13 @@ const lum = (h) => {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 };
 
-function garment(type, c, bg) {
+// worn: the same thing on a drawn person, for the "on a model" photos.
+const SKIN = '#e3bf9f';
+const PERSON = `<path d="M136 250 L134 388 M164 250 L166 388" stroke="#4b4f58" stroke-width="25" stroke-linecap="round"/>`
+  + `<path d="M108 146 L98 238 M192 146 L202 238" stroke="${SKIN}" stroke-width="13" stroke-linecap="round"/>`
+  + `<path d="M150 92 L150 120" stroke="${SKIN}" stroke-width="17"/><circle cx="150" cy="70" r="24" fill="${SKIN}"/>`
+  + '<path d="M125 72 Q122 40 150 40 Q178 40 175 72 Q168 54 150 55 Q132 54 125 72 Z" fill="#4a3528"/>';
+function garment(type, c, bg, worn = false) {
   const dark = lum(c) < 0.3;
   const d = mix(c, '#000000', dark ? 0.35 : 0.16);
   const ln = dark ? mix(c, '#ffffff', 0.28) : mix(c, '#000000', 0.32);
@@ -114,6 +120,7 @@ function garment(type, c, bg) {
         + `<circle cx="132" cy="196" r="2.2" fill="${ln}" opacity=".6"/><circle cx="186" cy="196" r="2.2" fill="${ln}" opacity=".6"/>`;
       break;
   }
+  if (worn) { g = `${PERSON}<g transform="translate(60 62) scale(.6)">${g}</g>`; shadowY = 392; }
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 400"><rect width="300" height="400" fill="${bg}"/><ellipse cx="150" cy="${shadowY}" rx="100" ry="9" fill="#000" opacity=".07"/>${g}</svg>`;
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
 }
@@ -167,18 +174,24 @@ const SAMPLE = [
     'Elastan qo‘shilgan paxta, toraygan bichim.', 'Хлопок с эластаном, зауженный крой.'],
 ];
 
+const WORN = ['tee', 'hoodie', 'shirt', 'polo', 'puffer', 'dress'];
+const FIT = { puffer: 'small', sneaker: 'small', hoodie: 'large' };
+
 function defaults() {
   const categories = [
     ['Futbolkalar', 'Футболки'], ['Xudi va kurtkalar', 'Худи и куртки'], ['Shimlar', 'Брюки и джинсы'],
     ['Ko‘ylaklar', 'Рубашки'], ['Ayollar uchun', 'Для женщин'], ['Poyabzal', 'Обувь'], ['Aksessuarlar', 'Аксессуары'],
   ].map(([name_uz, name_ru], i) => ({ id: i + 1, name_uz, name_ru, sort: i, visible: true, size_chart: DEMO_CHARTS[i + 1] || '' }));
   const products = SAMPLE.map(([cat, type, name_uz, name_ru, price, old_price, colors, sizes, is_new, desc_uz, desc_ru], i) => {
-    const photos = colors.map((col) => garment(type, col.hex, BG[i % BG.length]));
+    const bg = BG[i % BG.length];
+    const flat = colors.map((col) => garment(type, col.hex, bg));
+    const worn = WORN.includes(type) ? colors.map((col) => garment(type, col.hex, bg, true)) : [];
     const p = {
       id: SAMPLE.length - i, category_id: cat, name_uz, name_ru, desc_uz, desc_ru, price, old_price,
-      colors: colors.map((col, k) => ({ ...col, photos: [photos[k]] })), sizes, is_new,
-      in_stock: type !== 'polo', visible: true, sort: 0, photos,
+      colors: colors.map((col, k) => ({ ...col, photos: [flat[k], worn[k]].filter(Boolean) })), sizes, is_new,
+      in_stock: type !== 'polo', visible: true, sort: 0, photos: flat.flatMap((u, k) => [u, worn[k]].filter(Boolean)),
       track_stock: type !== 'polo' && type !== 'cap', stock: {}, version: 1,
+      fit: FIT[type] || '', model_photos: worn,
     };
     // Varied sample stock: some variants sold out, some with 1–2 left.
     if (p.track_stock) variantKeys(p).forEach((k, n) => { p.stock[k] = [6, 0, 2, 9, 1, 4, 12, 3][(n + i) % 8]; });
@@ -193,7 +206,7 @@ function defaults() {
     card_number: '8600 0000 0000 0000', card_owner: 'DEMO',
     channel: '', contact: '', orders_chat: '', post_lang: 'uz', admin_lang: 'uz',
     pay_click: true, pay_payme: true, seller_info: '', remind_hours: 3, digest_hour: 9, low_stock: 2, pay_hours: 24,
-    zones: clone(DEMO_ZONES),
+    zones: clone(DEMO_ZONES), gifts: clone(DEMO_GIFTS),
   };
   return {
     categories, products, settings, orders: [], staff: [], seq: { product: 100, category: 100, order: 1000, broadcast: 0 },
@@ -206,6 +219,12 @@ const DEMO_ZONES = [
   { id: 'z1', name_uz: 'Toshkent shahri', name_ru: 'Ташкент', price: 25000, free_from: 500000, slots: true, days_min: 0, days_max: 0 },
   { id: 'z2', name_uz: 'Toshkent viloyati', name_ru: 'Ташкентская область', price: 35000, free_from: 0, slots: false, days_min: 1, days_max: 2 },
   { id: 'z3', name_uz: 'Boshqa viloyatlar', name_ru: 'Другие регионы', price: 45000, free_from: 0, slots: false, days_min: 2, days_max: 4 },
+];
+
+// Gifts of the demo: a name without stock, and a product (the cap).
+const DEMO_GIFTS = [
+  { id: 'g1', from: 300000, product_id: null, name_uz: 'Paypoq, 1 juft', name_ru: 'Носки, 1 пара' },
+  { id: 'g2', from: 800000, product_id: 3, name_uz: '', name_ru: '' },
 ];
 
 // ---------- localStorage "database" ----------
@@ -229,6 +248,8 @@ function load() {
   }
   if (db.settings && db.settings.zones === undefined) db.settings.zones = clone(DEMO_ZONES); // saved before the zones
   if (db.settings) db.settings.pay_hours ??= 24; // saved before the time to pay
+  if (db.settings) db.settings.gifts ??= clone(DEMO_GIFTS); // saved before the gifts
+  db.products.forEach((p) => { p.fit ??= ''; p.model_photos ??= []; });
   db.sales ??= []; // sold in the shop itself
   db.seq.sale ??= 0;
   return db;
@@ -335,6 +356,16 @@ function placeOrder(d, o, me) {
       moves.push({ p, key: it.key, before, after: before - it.qty });
     } else if (!p.in_stock) fail('unavailable');
   }
+  const g = o.gift?.product_id ? d.products.find((x) => x.id === o.gift.product_id) : null;
+  if (o.gift?.product_id) {
+    if (!g || !g.visible || !!g.track_stock !== o.gift.tracked) fail('stale');
+    if (o.gift.tracked) {
+      const had = moves.filter((m) => m.p === g && m.key === o.gift.key).pop();
+      const before = had ? had.after : Number(g.stock?.[o.gift.key]) || 0;
+      if (before < 1) fail('stale');
+      moves.push({ p: g, key: o.gift.key, before, after: before - 1 });
+    } else if (!g.in_stock) fail('stale');
+  }
   let pr = null;
   if (o.promo_code) {
     pr = (d.promos || []).find((x) => x.code === o.promo_code);
@@ -367,7 +398,7 @@ function setStatus(d, b) {
   o.status_notice = 'sent';
   payClock(d, o, waited);
   if (o.status === 'canceled' && !o.stock_returned) {
-    for (const it of o.items) {
+    for (const it of [...o.items, ...(o.gift?.product_id ? [{ ...o.gift, id: o.gift.product_id, qty: 1 }] : [])]) {
       const p = d.products.find((x) => x.id === it.id);
       if (it.tracked && p?.track_stock && it.key in p.stock) p.stock[it.key] += it.qty;
     }
@@ -471,7 +502,7 @@ export async function demoCall(action, b) {
       const promo = code ? (d.promos || []).find((x) => x.code === code) || null : null;
       const r = placeOrder(d, buildOrder(d.products, d.settings, b, deliveryClock(), promo), me);
       persist();
-      return { id: r.order.id, total: r.order.total, pay_due: r.order.pay_due };
+      return { id: r.order.id, total: r.order.total, pay_due: r.order.pay_due, gift: r.order.gift };
     }
     case 'cart':
       return { ok: true };

@@ -8,7 +8,7 @@ import {
   deliveryCost, variantQty, sizesFor, colorsFor, available, photosFor, SLOTS, deliveryClock, slotOpen,
   paymentsFor, normalizePhone, LIMITS, vkey, parseSizeChart, promoDiscount, cleanCode,
   SORTS, emptyFilter, filterCount, facets, applyFilter, compareSizes, cleanFavs, zonesOf, zoneFor, needsSlot,
-  shortTime,
+  shortTime, fitHint, cardPhoto, hasBothPhotos, addOns, giftsOf, giftItem, giftFor,
 } from './shared.js';
 import { installAdmin } from './admin.js';
 import { CONFIG } from './config.js';
@@ -23,7 +23,7 @@ const A = {}; // click actions (data-act)
 const UID = TG.user()?.id || 'guest';
 const KEY = {
   cart: `shop_cart_v2_${UID}`, favs: `shop_fav_v2_${UID}`, nonce: `shop_nonce_${UID}`, profile: `shop_profile_v2_${UID}`,
-  waits: `shop_waits_${UID}`, favSync: `shop_fav_sync_${UID}`,
+  waits: `shop_waits_${UID}`, favSync: `shop_fav_sync_${UID}`, worn: 'shop_worn',
 };
 
 const S = {
@@ -55,6 +55,9 @@ const S = {
   rate: {}, // rating drafts by order id: { n, text }
   canceling: null, // the order being cancelled
   receiptBusy: null, // the order whose receipt is being sent
+  tone: {}, // the colour chosen on a catalogue card: { product id: hex }
+  worn: localStorage.getItem(KEY.worn) === '1', // cards show the thing on a person where there is such a photo
+  adds: null, // "add to the order": the ids on the screen, so that they keep their places
 };
 
 // ---------- helpers ----------
@@ -106,6 +109,15 @@ const saleEnds = (p, short) => {
   if (p.sale_until === today) return t(short ? 'saleTodayS' : 'saleToday');
   if (p.sale_until === tomorrow) return t(short ? 'saleTomorrowS' : 'saleTomorrow');
   return t(short ? 'saleUntilS' : 'saleUntil', `${d}.${m}`);
+};
+const firstHex = (p) => colorsFor(p)[0]?.hex ?? p.colors?.[0]?.hex ?? null;
+// The photo on a catalogue card: the colour chosen there, the thing itself or on a person.
+const cardHex = (p) => (colorOf(p, S.tone[p.id]) ? S.tone[p.id] : firstHex(p));
+const cardSrc = (p) => cardPhoto(p, cardHex(p), S.worn ? 'model' : 'item') || p.photos?.[0] || '';
+// "Runs small: if you usually wear M, take L"; with a chosen size "L fits like M". '' for a usual fit.
+const fitText = (p, size) => {
+  const x = fitHint(p, size || '');
+  return x ? t(`fit_${x.fit}${!x.usual ? '_any' : size ? '_sel' : ''}`, x.usual, x.take) : '';
 };
 const cover = (p) => photosFor(p, colorsFor(p)[0]?.hex ?? p.colors?.[0]?.hex)[0] || p.photos?.[0] || '';
 
@@ -209,6 +221,7 @@ function reset(name, params) {
 function openTab(name) {
   if (S.sheet) closeSheet(true);
   const same = onTabs() && cur().name === name;
+  if (!same) S.adds = null;
   if (cur().name === 'home') S.homeY = window.scrollY;
   S.stack = [{ name }];
   if (name === 'profile' && !same) loadMyOrders();
@@ -221,6 +234,7 @@ function render(y) {
   const v = V[r.name] || V.home;
   const keepY = y ?? window.scrollY;
   const chipsX = root.querySelector('.chips')?.scrollLeft || 0;
+  const addsX = root.querySelector('.adds')?.scrollLeft || 0;
   const nav = !onTabs() && !TG.hasNativeBack()
     ? `<div class="navbar"><button class="ibtn" data-act="back" aria-label="${t('back')}">${icon.back}</button><span class="nav-title">${esc(v.title ? v.title(r) : '')}</span></div>`
     : '';
@@ -228,6 +242,7 @@ function render(y) {
   renderTabs();
   syncChrome();
   showChosen(y === undefined ? chipsX : 0);
+  if (y === undefined && addsX && root.querySelector('.adds')) root.querySelector('.adds').scrollLeft = addsX;
   v.after?.(r);
   window.scrollTo(0, keepY);
 }
@@ -316,10 +331,12 @@ const heartBtn = (id) => {
   return `<button class="round heart" data-act="fav" data-id="${id}" aria-pressed="${on}" aria-label="${t(on ? 'favRemove' : 'favAdd')}">${on ? icon.heartOn : icon.heart}</button>`;
 };
 
-// The sizes a buyer can get now, in any colour: a quiet line on the card.
+// The sizes a buyer can get now, in any colour or in the one chosen on the card: a quiet line there.
 function sizesLine(p) {
+  const tone = colorOf(p, S.tone[p.id]);
+  if (tone && !colorsFor(p).includes(tone)) return t('toneOut');
   if (!p.sizes?.length) return '';
-  const shades = p.track_stock ? colorsFor(p) : [];
+  const shades = p.track_stock ? (tone ? [tone] : colorsFor(p)) : [];
   const have = new Set((shades.length ? shades.map((c) => c.hex) : [null]).flatMap((hex) => sizesFor(p, hex)));
   return p.sizes.filter((z) => have.has(z)).join(' · ');
 }
@@ -328,18 +345,23 @@ function card(p) {
   const off = discount(p);
   const name = L(p, 'name');
   const ok = available(p);
-  const src = cover(p);
+  const src = cardSrc(p);
   const img = src ? `<img src="${esc(src)}" loading="lazy" alt="">` : `<div class="noimg">${icon.image}</div>`;
   const badge = off ? `<span class="badge sale">−${off}%</span>` : p.is_new ? `<span class="badge">${t('isNew')}</span>` : '';
-  const shades = p.track_stock ? colorsFor(p) : p.colors || [];
+  // Every colour of the product; a tap shows it on the card. Sold-out ones are crossed out.
+  const shades = p.colors || [];
+  const have = colorsFor(p);
+  const most = shades.length > 5 ? 4 : 5;
   const tones = shades.length > 1
-    ? `<div class="tones">${shades.slice(0, 6).map((c) => `<i style="background:${esc(c.hex)}" title="${esc(L(c, 'name'))}"></i>`).join('')}</div>`
+    ? `<div class="tones" role="group" aria-label="${t('color')}">${shades.slice(0, most).map((c) =>
+      `<button class="tone${ok && have.includes(c) ? '' : ' gone'}" data-act="tone" data-id="${p.id}" data-hex="${esc(c.hex)}" aria-pressed="${c.hex === cardHex(p)}" aria-label="${esc(L(c, 'name') || c.hex)}${ok && have.includes(c) ? '' : `, ${t('out')}`}"><i style="background:${esc(c.hex)}"></i></button>`).join('')}${
+      shades.length > most ? `<button class="tone-n" data-act="open" data-id="${p.id}" aria-label="${t('allColors', shades.length)}">+${shades.length - most}</button>` : ''}</div>`
     : '';
   const sizes = ok ? sizesLine(p) : '';
   return `<article class="card${ok ? '' : ' is-out'}">
     <div class="photo-wrap"><button class="photo" data-act="open" data-id="${p.id}" aria-label="${esc(name)}">${img}</button>${badge}${saleEnds(p) ? `<span class="badge till">${saleEnds(p, true)}</span>` : ''}${heartBtn(p.id)}</div>
     <button class="title" data-act="open" data-id="${p.id}"><span>${esc(name)}</span></button>
-    ${sizes ? `<div class="card-sizes">${esc(sizes)}</div>` : ''}${tones}
+    ${sizes || tones ? `<div class="card-sizes">${esc(sizes) || '&nbsp;'}</div>` : ''}${tones}
     <div class="price-row">
       <div class="price">${money(p.price)}${off ? `<s>${fmt(p.old_price)}</s>` : ''}</div>
       ${ok
@@ -348,6 +370,27 @@ function card(p) {
     </div>
   </article>`;
 }
+
+// A colour chosen on the card: only this card changes, so the list does not jump.
+A.tone = (d, el) => {
+  const p = prod(d.id);
+  const box = el.closest('.card');
+  if (!p || !box) return;
+  S.tone[p.id] = d.hex;
+  TG.haptic.sel();
+  const img = box.querySelector('.photo img');
+  if (img) img.src = cardSrc(p);
+  box.querySelectorAll('.tone').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.hex === d.hex)));
+  const sizes = box.querySelector('.card-sizes');
+  if (sizes) sizes.textContent = (available(p) && sizesLine(p)) || '\u00a0';
+};
+// Photos of the thing or of the thing on a person, for the whole catalogue.
+A.worn = () => {
+  S.worn = !S.worn;
+  localStorage.setItem(KEY.worn, S.worn ? '1' : '0');
+  TG.haptic.sel();
+  refreshGrid();
+};
 
 // The chosen filters as small chips: a tap takes one away.
 function pillsHTML() {
@@ -368,7 +411,9 @@ function gridHTML() {
   if (!S.catalog.products.length) return emptyBlock(icon.bag, t('emptyShop'), t('emptyShopHint'));
   const ps = filtered();
   const n = filterCount(S.f);
-  const tools = `<div class="ftools"><span>${esc(t('models', ps.length))}</span>
+  const worn = hasBothPhotos(S.catalog.products)
+    ? `<button class="fbtn worn${S.worn ? ' on' : ''}" data-act="worn" aria-pressed="${S.worn}">${icon.user}${t('onModel')}</button>` : '';
+  const tools = `<div class="ftools"><span>${esc(t('models', ps.length))}</span>${worn}
     <button class="fbtn${n ? ' on' : ''}" data-act="filter-open">${icon.sliders}${t('filters')}${n ? `<b>${n}</b>` : ''}</button></div>${pillsHTML()}`;
   if (!ps.length) {
     return tools + (n
@@ -586,7 +631,7 @@ A.quick = (d) => {
   const colors = p.track_stock ? colorsFor(p) : p.colors || [];
   const hex = colors[0]?.hex ?? null;
   const sizes = sizesFor(p, hex);
-  if (colors.length > 1 || sizes.length > 1 || (p.sizes?.length && !sizes.length)) { openProduct(p.id); return; }
+  if (colors.length > 1 || sizes.length > 1 || (p.sizes?.length && !sizes.length)) { openProduct(p.id, cardHex(p), cardSrc(p)); return; }
   if (!putInCart(p, sizes[0] ?? null, hex)) return;
   TG.haptic.ok();
   toast(t('added'));
@@ -656,10 +701,12 @@ function sheetHTML(p, descOpen, chartOpen) {
   const col = colorOf(p, sel.color);
   const s = settings();
   const anyOk = available(p);
-  // Sold out: every colour stays selectable, so the buyer can ask for the one they want.
-  const colors = p.track_stock && anyOk ? colorsFor(p) : p.colors || [];
+  // Every colour can be chosen: a buyer may ask to be told about a sold-out one.
+  const colors = p.colors || [];
+  const have = colorsFor(p);
   const sizes = sizesFor(p, sel.color);
-  const ok = anyOk && (!p.colors?.length || colors.some((c) => c.hex === sel.color));
+  const ok = anyOk && (!colors.length || have.some((c) => c.hex === sel.color));
+  const fit = fitText(p, sel.size);
   const needSize = p.sizes?.length && !sel.size;
   const left = needSize ? null : variantQty(p, sel.color, sel.size);
   const outSizes = p.sizes?.length && p.track_stock ? p.sizes.filter((z) => variantQty(p, sel.color, z) < 1) : [];
@@ -699,10 +746,12 @@ function sheetHTML(p, descOpen, chartOpen) {
       <div class="legend">${t('color')} · <span>${esc(L(col, 'name'))}</span></div>
       <div class="swatches">${colors.map((c) => {
         const on = c.hex === sel.color;
-        return `<button class="swatch" style="--tone:${esc(c.hex)}" data-act="color" data-hex="${esc(c.hex)}" aria-pressed="${on}" aria-label="${esc(L(c, 'name'))}"><span>${on ? icon.check : ''}</span></button>`;
+        const gone = !anyOk || !have.includes(c);
+        return `<button class="swatch${gone ? ' gone' : ''}" style="--tone:${esc(c.hex)}" data-act="color" data-hex="${esc(c.hex)}" aria-pressed="${on}" aria-label="${esc(L(c, 'name'))}${gone ? `, ${t('out')}` : ''}"><span>${on ? icon.check : ''}</span></button>`;
       }).join('')}</div>` : ''}
     ${p.sizes?.length && ok ? `
       <div class="legend">${t('size')}</div>
+      ${fit ? `<div class="fit">${icon.ruler}<span>${esc(fit)}</span></div>` : ''}
       <div class="sizes">${sizes.map((z) => `<button class="size${z === sel.size ? ' on' : ''}" data-act="size" data-v="${esc(z)}" aria-pressed="${z === sel.size}">${esc(z)}</button>`).join('')}</div>
       ${outSizes.length ? (sel.waitOpen
         ? `<div class="legend">${t('waitPick')}</div>${waitChips(p, outSizes)}`
@@ -738,12 +787,12 @@ function renderSheet() {
   }, { passive: true });
 }
 
-function openProduct(id) {
+function openProduct(id, tone, src) {
   const p = prod(id);
   if (!p) return;
-  const hex = (p.track_stock ? colorsFor(p) : p.colors || [])[0]?.hex ?? p.colors?.[0]?.hex ?? null;
+  const hex = colorOf(p, tone) ? tone : firstHex(p);
   const sizes = sizesFor(p, hex);
-  S.sel = { color: hex, size: sizes.length === 1 && p.sizes?.length ? sizes[0] : null, added: false, photo: 0 };
+  S.sel = { color: hex, size: sizes.length === 1 && p.sizes?.length ? sizes[0] : null, added: false, photo: Math.max(0, photosFor(p, hex).indexOf(src)) };
   // From a rail inside the sheet: the next product starts at the top, without the slide-in.
   const old = sheetEl.querySelector('.sheet');
   if (old) { old.scrollTop = 0; old.querySelectorAll('details').forEach((d) => { d.open = false; }); }
@@ -773,7 +822,13 @@ function closeSheet(quiet) {
   syncChrome();
 }
 
-A.open = (d) => { TG.haptic.tap(); openProduct(d.id); };
+// From a card the product opens in the colour and at the photo seen there, from the cart in the colour of the line.
+A.open = (d, el) => {
+  TG.haptic.tap();
+  const p = prod(d.id);
+  if (p && el?.closest('.card')) openProduct(p.id, cardHex(p), cardSrc(p));
+  else openProduct(d.id, d.hex);
+};
 A['sheet-close'] = () => closeSheet();
 A['sheet-cart'] = () => openTab('cart');
 A['sheet-add'] = () => addToCart(prod(S.sheet?.id));
@@ -841,6 +896,84 @@ function addToCart(p) {
   renderTabs();
 }
 
+// ---------- gifts and free delivery ----------
+// The gift this cart gets now (the server counts it the same way), or null.
+const giftLines = () => cartLines().filter((l) => l.ok).map((l) => ({ id: l.id, qty: l.qty, color: l.color ? { hex: l.color } : null }));
+const giftNow = (sum) => (S.catalog ? giftFor(settings(), S.catalog.products, sum, giftLines()) : null);
+const giftName = (g) => [L(g, 'name'), g.color && L(g.color, 'name')].filter(Boolean).join(' · ');
+// "1,2 млн" where the whole number would not fit.
+const shortSum = (n) => (n >= 1e6 && n % 1e4 === 0 ? t('mln', String(n / 1e6).replace('.', ',')) : fmt(n));
+// What the buyer gets for a bigger order: free delivery (from ff) and the gifts, on one line. '' when there is nothing
+// (in the checkout also when everything is reached: the gift and the delivery are in the sums below).
+function goalsHTML(sum, ff, where = '', ahead = false) {
+  const lines = giftLines();
+  const goals = giftsOf(settings()).map((g) => giftItem(g, S.catalog.products, lines)).filter(Boolean).map((g) => ({ from: g.from, gift: g }));
+  const gifts = goals.length;
+  if (ff) goals.push({ from: ff, gift: null });
+  if (!goals.length) return '';
+  goals.sort((a, b) => a.from - b.from);
+  const next = goals.findIndex((g) => sum < g.from);
+  if (ahead && next < 0) return '';
+  const n = goals.length;
+  const now = goals.filter((g) => g.gift && sum >= g.from).pop();
+  const text = next < 0
+    ? [now ? t('giftYours', L(now.gift, 'name')) : '', ff ? t('freeReached') : ''].filter(Boolean).join('. ')
+    : goals[next].gift ? t('leftForGift', money(goals[next].from - sum), L(goals[next].gift, 'name')) : t('leftForFree', money(ff - sum));
+  const toFree = next < 0 ? !!ff : !goals[next].gift; // the zone is named only next to the words about delivery
+  if (n === 1) {
+    return `<div class="freebar"><p>${esc(text)}${toFree ? where : ''}</p><div class="bar"><i style="width:${Math.min(100, Math.round((sum / goals[0].from) * 100))}%"></i></div></div>`;
+  }
+  // The goals stand at equal distances; between two of them the line grows with the sum.
+  const at = (i) => (i < 0 ? 0 : (i + 0.5) / n);
+  const from = next > 0 ? goals[next - 1].from : 0;
+  const part = next < 0 ? 1 : at(next - 1) + (at(next) - at(next - 1)) * ((sum - from) / (goals[next].from - from));
+  return `<div class="freebar goals"><p>${esc(text)}${toFree ? where : ''}</p>
+    <div class="g-line" style="--n:${n}"><i class="g-fill" style="width:${Math.round(part * 100)}%"></i>${goals.map((g, i) => {
+      const done = next < 0 || i < next;
+      const face = done ? icon.check : !g.gift ? icon.truck : g.gift.photo ? `<img src="${esc(g.gift.photo)}" alt="">` : icon.gift;
+      return `<div class="g-goal${done ? ' done' : ''}"><span class="g-ic">${face}</span><b>${shortSum(g.from)}</b><small>${esc(g.gift ? L(g.gift, 'name') : t('freeShort'))}</small></div>`;
+    }).join('')}</div>${gifts > 1 ? `<p class="g-note">${t('giftOne')}</p>` : ''}</div>`;
+}
+
+// ---------- "add to the order" ----------
+// One tap on a size (or on "Add") puts the thing in the cart. The things keep their places while the buyer adds.
+function addsHTML() {
+  const left = (p) => p && available(p) && !S.cart.some((i) => i.id === p.id);
+  const keep = (S.adds || []).map(prod).filter(left);
+  const ps = [...keep, ...addOns(S.catalog.products, S.cart, S.bt || {}, 8).filter((p) => !keep.includes(p))].slice(0, 8);
+  S.adds = ps.map((p) => p.id);
+  if (!ps.length) return '';
+  const mine = new Set(S.cart.map((i) => i.size).filter(Boolean));
+  return `<div class="adds-box"><div class="rail-h">${t('addMore')}</div><div class="rail adds">${ps.map((p) => {
+    const hex = firstHex(p);
+    const src = photosFor(p, hex)[0] || p.photos?.[0] || '';
+    const name = L(p, 'name');
+    const sizes = p.sizes?.length ? sizesFor(p, hex) : [];
+    const add = (z, label, cls) => `<button class="${cls}" data-act="add-on" data-id="${p.id}" data-hex="${esc(hex || '')}" data-v="${esc(z)}" aria-label="${esc(t('addOne', name, z))}">${label}</button>`;
+    const note = p.colors?.length > 1 ? L(colorOf(p, hex), 'name') : '';
+    return `<article class="add">
+      <button class="add-top" data-act="open" data-id="${p.id}"><span class="add-ph">${src ? `<img src="${esc(src)}" loading="lazy" alt="" draggable="false">` : icon.image}</span>
+        <span class="add-main"><span class="add-name">${esc(name)}</span>${note ? `<small>${esc(note)}</small>` : ''}<b>${money(p.price)}</b></span></button>
+      ${sizes.length
+        ? `<small class="add-pick">${t(p.fit === 'small' ? 'addSizeSmall' : p.fit === 'large' ? 'addSizeLarge' : 'addSize')}</small><div class="add-sizes">${sizes.slice(0, sizes.length > 10 ? 9 : 10).map((z) => add(z, esc(z), `size sm${mine.has(z) ? ' mine' : ''}`)).join('')}${
+          sizes.length > 10 ? `<button class="size sm" data-act="open" data-id="${p.id}" aria-label="${t('more')}">…</button>` : ''}</div>`
+        : add('', `${icon.plus}${t('addBtn')}`, 'btn ghost add-btn')}
+    </article>`;
+  }).join('')}</div></div>`;
+}
+A['add-on'] = (d) => {
+  const p = prod(d.id);
+  if (!p || !putInCart(p, d.v || null, d.hex || null)) return;
+  TG.haptic.ok();
+  toast(t('addedOne', L(p, 'name') + (d.v ? ` · ${d.v}` : '')));
+  // The new line pushes the page down: keep the rail under the finger.
+  const top = () => root.querySelector('.adds-box')?.getBoundingClientRect().top;
+  const was = top();
+  render();
+  const now = top();
+  if (was !== undefined && now !== undefined) window.scrollBy(0, now - was);
+};
+
 // ---------- cart ----------
 V.cart = {
   html() {
@@ -862,10 +995,11 @@ V.cart = {
       const ph = l.p ? photosFor(l.p, l.color)[0] || '' : '';
       const short = !l.ok && l.left > 0;
       return `<div class="cl">
-        <button class="thumb" data-act="open" data-id="${l.id}" aria-label="${esc(l.p ? L(l.p, 'name') : '')}">${ph ? `<img src="${esc(ph)}" alt="">` : ''}</button>
+        <button class="thumb" data-act="open" data-id="${l.id}" data-hex="${esc(l.color || '')}" aria-label="${esc(l.p ? L(l.p, 'name') : '')}">${ph ? `<img src="${esc(ph)}" alt="">` : ''}</button>
         <div class="grow">
           <div class="cl-name">${esc(l.p ? L(l.p, 'name') : '—')}</div>
           ${meta ? `<div class="cl-meta">${esc(meta)}</div>` : ''}
+          ${l.p && l.size && fitText(l.p, l.size) ? `<div class="cl-fit">${esc(fitText(l.p, l.size))}</div>` : ''}
           ${l.ok
             ? `<div class="cl-sum">${money(l.sum)}</div>${l.p.track_stock && l.left <= 2 ? `<div class="cl-left">${t('leftN', l.left)}</div>` : ''}`
             : `<div class="cl-na">${short ? t('onlyLeft', l.left) : t('unavailable')}</div>
@@ -875,12 +1009,14 @@ V.cart = {
       </div>`;
     }).join('');
     const where = z && zones.length > 1 ? ` <small>${esc(t('freeForZone', L(z, 'name')))}</small>` : '';
-    const free = ff && price
-      ? `<div class="freebar"><p>${sub >= ff ? t('freeReached') : t('leftForFree', money(ff - sub))}${where}</p><div class="bar"><i style="width:${Math.min(100, Math.round((sub / ff) * 100))}%"></i></div></div>`
-      : `<p>${price || zones.some((x) => x.price) ? t('cartHint') : t('freeReached')}</p>`;
+    const goals = goalsHTML(sub, price ? ff : 0, ff && price ? where : '');
+    const gift = giftNow(sub);
+    const giftRow = gift ? `<div class="cl gift"><span class="thumb">${gift.photo ? `<img src="${esc(gift.photo)}" alt="">` : icon.gift}</span>
+        <div class="grow"><div class="cl-name">${esc(giftName(gift))}</div><div class="cl-meta">${t('giftIn')}</div></div><b>${t('free')}</b></div>` : '';
+    const note = ff && price ? '' : `<p>${price || zones.some((x) => x.price) ? t('cartHint') : t('freeReached')}</p>`;
     const blocked = lines.some((l) => !l.ok);
-    return `${pageTitle(t('cart'))}${rows}
-      <div class="cart-total"><div class="jami">${t('total')} · ${money(sub)}</div>${free}</div>
+    return `${pageTitle(t('cart'))}${goals ? `<div class="cart-goals">${goals}</div>` : ''}${rows}${giftRow}${addsHTML()}
+      <div class="cart-total"><div class="jami">${t('total')} · ${money(sub)}</div>${note}</div>
       <div class="cart-actions"><button class="primary" data-act="checkout"${cartCount() && !blocked ? '' : ' disabled'}>${t('checkout')}</button></div>`;
   },
 };
@@ -988,10 +1124,13 @@ V.checkout = {
     const f = S.form;
     const s = settings();
     const { sub, disc, del, total, missing } = totals();
+    const gift = giftNow(sub - disc);
     const courierPrice = deliveryCost(s, 'courier', sub - disc);
     const zones = zonesOf(s);
     const zone = chosenZone(f);
     const withSlot = needsSlot(f.delivery, zone);
+    const ff = f.delivery === 'courier' && !missing ? Number(zone ? zone.price && zone.free_from : s.delivery_price && s.free_from) || 0 : 0;
+    const goals = goalsHTML(sub - disc, ff, '', true);
     const bad = S.bad || {};
     const clock = deliveryClock();
     const minDate = SLOTS.some((x) => slotOpen(clock.today, x, clock)) ? clock.today : clock.tomorrow;
@@ -1043,8 +1182,13 @@ V.checkout = {
       <div class="sec">
         <label class="field"><textarea rows="2" data-bind="form.comment" placeholder="${t('commentPh')}" maxlength="500" aria-label="${t('comment')}">${esc(f.comment)}</textarea></label>
       </div>
+      ${addsHTML()}
       <div class="sec-h">${t('yourOrder')}</div>
       <div class="sec"><div style="padding:12px 14px">
+        ${goals ? `<div class="co-goals">${goals}</div>` : ''}
+        <div class="co-lines">${cartLines().filter((l) => l.ok).map((l) => `<div class="sum-row"><span>${esc([L(l.p, 'name'), l.color && L(colorOf(l.p, l.color), 'name'), l.size].filter(Boolean).join(' · '))}${l.qty > 1 ? ` × ${l.qty}` : ''}</span><span>${money(l.sum)}</span></div>`).join('')}
+          ${gift ? `<div class="sum-row gift"><span>${icon.gift}${t('gift')}: ${esc(giftName(gift))}</span><span>${t('free')}</span></div>` : ''}
+          <button class="link-btn" data-act="back">${t('editCart')}</button></div>
         ${promoHTML(sub)}
         <div class="sum-row"><span>${t('goods')} · ${cartCount()}</span><span>${money(sub)}</span></div>
         ${disc ? `<div class="sum-row disc"><span>${t('discount')} · ${esc(S.promo.code)}</span><span>−${money(disc)}</span></div>` : ''}
@@ -1152,6 +1296,7 @@ async function submitOrder() {
     const res = await api.call('order', {
       items,
       shown: subtotal(), // the server refuses the order if the prices are not the ones on the screen
+      gift: giftNow(subtotal() - promoNow())?.id || null, // the same for the gift
       lang: lang(),
       nonce,
       customer: {
@@ -1222,6 +1367,7 @@ V.done = {
     return `<div class="done"><div class="done-ic">${icon.check}</div>
       <h2>${t('thanks')}</h2>
       <p class="muted">${t('orderNo', o.id)} · ${money(o.total)}</p>
+      ${o.gift ? `<p class="done-gift">${icon.gift}${t('gift')}: ${esc(giftName(o.gift))}</p>` : ''}
       ${o.date ? `<p class="muted">${t(o.pickup ? 'pickupWhen' : 'deliveryWhen')}: ${esc(dmy(o.date))} · ${esc(o.slot)}</p>` : o.term ? `<p class="muted">${t('zoneTerm')}: ${esc(o.term)}</p>` : ''}
       <p class="muted">${t('thanksHint')}</p>${card}
       <button class="secondary" data-act="tab" data-v="profile">${t('myOrders')}</button></div>`;
@@ -1231,7 +1377,7 @@ V.done = {
 A.copy = async (d) => { if (await TG.copyText(d.v)) { TG.haptic.ok(); toast(t('copied')); } };
 
 // ---------- profile & my orders ----------
-const itemsLine = (o) => o.items.map((i) => `${L(i, 'name')}${i.size ? ` (${i.size})` : ''} × ${i.qty}`).join(', ');
+const itemsLine = (o) => o.items.map((i) => `${L(i, 'name')}${i.size ? ` (${i.size})` : ''} × ${i.qty}`).concat(o.gift ? `🎁 ${L(o.gift, 'name')}` : []).join(', ');
 const dateStr = (iso) => {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
@@ -1288,7 +1434,7 @@ function orderCard(o) {
   const items = o.items.map((i) => {
     const meta = [i.color && L(i.color, 'name'), i.size].filter(Boolean).join(' · ');
     return `<div>${esc(L(i, 'name'))}${meta ? ` · ${esc(meta)}` : ''} × ${i.qty}</div>`;
-  }).join('');
+  }).concat(o.gift ? `<div class="o-gift">${icon.gift}${t('gift')}: ${esc(giftName(o.gift))}</div>` : []).join('');
   const rows = [
     o.delivery_date ? `🗓 ${esc(dmy(o.delivery_date))} · ${esc(o.delivery_slot)}`
       : o.delivery === 'courier' && o.zone && !o.zone.slots ? `🗓 ${t('zoneTerm')}: ${t('daysN', o.zone.days_min, o.zone.days_max)}` : '',
@@ -1479,17 +1625,21 @@ for (const type of ['pointerdown', 'focusin', 'focusout']) root.addEventListener
 // A mouse cannot swipe a row of buttons, so it drags the row; the click that ends a drag does not count.
 let drag = null;
 root.addEventListener('pointerdown', (e) => {
-  const row = e.pointerType === 'mouse' && e.button === 0 ? e.target.closest?.('.chips') : null;
+  const row = e.pointerType === 'mouse' && e.button === 0 ? e.target.closest?.('.chips, .rail') : null;
   drag = row && row.scrollWidth > row.clientWidth ? { row, x: e.clientX, from: row.scrollLeft, moved: false } : null;
 });
 window.addEventListener('pointermove', (e) => {
   if (!drag) return;
   if (!e.buttons) { drag = null; return; }
   const dx = e.clientX - drag.x;
-  if (Math.abs(dx) > 5) drag.moved = true;
+  if (Math.abs(dx) > 5 && !drag.moved) { drag.moved = true; drag.row.style.scrollSnapType = 'none'; }
   if (drag.moved) drag.row.scrollLeft = drag.from - dx;
 });
-window.addEventListener('pointerup', () => { if (drag) setTimeout(() => { drag = null; }); });
+window.addEventListener('pointerup', () => {
+  if (!drag) return;
+  drag.row.style.scrollSnapType = '';
+  setTimeout(() => { drag = null; });
+});
 root.addEventListener('click', (e) => { if (drag?.moved) { e.stopPropagation(); e.preventDefault(); } }, true);
 root.addEventListener('input', onInput);
 root.addEventListener('change', onInput);

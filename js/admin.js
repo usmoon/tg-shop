@@ -7,7 +7,7 @@ import * as api from './api.js';
 import { icon } from './icons.js';
 import {
   cleanCourier, totalStock, variantKeys, vkey, photosFor, LIMITS, STATUSES, parseSizeChart, REMIND_HOURS, cleanCode, DIGEST_HOURS, LOW_STOCK, PAY_HOURS, shortTime,
-  isWeak, weakReason, WEAK_VIEWERS, deliveryClock,
+  isWeak, weakReason, WEAK_VIEWERS, deliveryClock, fitHint, giftItem, FITS,
 } from './shared.js';
 
 const QUICK_COLORS = [
@@ -71,11 +71,12 @@ export function installAdmin(ctx) {
   S.cedit = null;
   S.sedit = null;
   S.zedit = null;
+  S.gedit = null;
   S.cour = null;
   S.sell = null; // a sale made in the shop: { id, color, size, qty, price, nonce }
   S.saving = false;
 
-  const adminScreens = ['admin', 'adm_order', 'adm_courier', 'adm_product', 'adm_cat', 'adm_restock', 'adm_sell', 'adm_promo', 'adm_zone'];
+  const adminScreens = ['admin', 'adm_order', 'adm_courier', 'adm_product', 'adm_cat', 'adm_restock', 'adm_sell', 'adm_promo', 'adm_zone', 'adm_gift'];
   const onAdmin = () => adminScreens.includes(cur().name);
   const isOwner = () => S.role === 'owner';
   const fail = (e) => { TG.haptic.err(); TG.alertBox(errText(e)); };
@@ -352,7 +353,10 @@ export function installAdmin(ctx) {
         </div>
         ${o.comment ? `<div class="sec-h">${t('comment')}</div><div class="sec"><div class="kv"><span>${esc(o.comment)}</span></div></div>` : ''}
         <div class="sec-h">${t('items')} · ${esc(dateStr(o.created_at))}</div>
-        <div class="sec">${items}
+        <div class="sec">${items}${o.gift ? `<div class="row gift-row" style="cursor:default">
+          <div class="row-img gift-img">${o.gift.photo ? `<img src="${esc(o.gift.photo)}" alt="">` : icon.gift}</div>
+          <div class="row-main"><div class="row-title">${esc([L(o.gift, 'name'), o.gift.color && L(o.gift.color, 'name')].filter(Boolean).join(' · '))}</div><div class="row-sub">${t('giftIn')}</div></div>
+          <div class="row-end"><b>${t('free')}</b></div></div>` : ''}
           <div style="padding:10px 14px">
             <div class="sum-row"><span>${t('goods')}</span><span>${money(o.subtotal)}</span></div>
             ${o.discount ? `<div class="sum-row disc"><span>${t('discount')} · ${esc(o.promo_code || '')}</span><span>−${money(o.discount)}</span></div>` : ''}
@@ -705,7 +709,7 @@ export function installAdmin(ctx) {
       : {
           name_uz: '', name_ru: '', desc_uz: '', desc_ru: '', price: '', old_price: '', sale_until: '',
           category_id: S.adm.data.categories[0]?.id ?? '', sizes: [], colors: [], photos: [],
-          in_stock: true, visible: true, is_new: true, track_stock: false, stock: {},
+          in_stock: true, visible: true, is_new: true, track_stock: false, stock: {}, fit: '', model_photos: [],
         };
     S.edit = {
       ...src,
@@ -713,6 +717,8 @@ export function installAdmin(ctx) {
       price: src.price ? String(src.price) : '',
       old_price: src.old_price ? String(src.old_price) : '',
       sale_until: src.sale_until || '',
+      fit: src.fit || '',
+      model_photos: src.model_photos || [],
       sizesText: (src.sizes || []).join(', '),
       stock: Object.fromEntries(Object.entries(src.stock || {}).map(([k, v]) => [k, String(v)])),
       base: { ...(src.stock || {}) }, // what the editor loaded: the server keeps sales made meanwhile
@@ -735,6 +741,11 @@ export function installAdmin(ctx) {
   const editSizes = (e) => e.sizesText.split(/[,;]+/).map((s) => s.trim()).filter(Boolean)
     .filter((s, i, a) => a.indexOf(s) === i).slice(0, LIMITS.sizes);
 
+  // The size hint in the words the buyer will read.
+  const fitSeen = (e) => {
+    const x = fitHint({ ...e, visible: true, in_stock: true, track_stock: false, sizes: editSizes(e) });
+    return x ? t('fitSeen', t(`fit_${x.fit}${x.usual ? '' : '_any'}`, x.usual, x.take)) : t('fitNone');
+  };
   function stockGrid(e) {
     const sizes = editSizes(e);
     const colors = e.colors.length ? e.colors : [null];
@@ -779,6 +790,12 @@ export function installAdmin(ctx) {
         <div class="sec"><div class="ph-row">${photos}${busy}
           ${e.photos.length + e.uploading < LIMITS.photos ? `<label class="ph add">${icon.camera}<span>${t('addPhoto')}</span><input type="file" accept="image/*" multiple data-upload></label>` : ''}</div></div>
         <div class="sec-f">${t('photosHint')}</div>
+        ${e.photos.length > 1 ? `<div class="sec-h">${t('wornTitle')}</div>
+        <div class="sec"><div class="cph worn-pick" role="group" aria-label="${t('wornTitle')}">${e.photos.map((u, k) => {
+          const on = e.model_photos.includes(u);
+          return `<button class="cph-i${on ? ' on' : ''}" data-act="ph-worn" data-i="${k}" aria-pressed="${on}" aria-label="${k + 1}"><img src="${esc(u)}" alt=""></button>`;
+        }).join('')}</div></div>
+        <div class="sec-f">${t('wornHint')}</div>` : ''}
 
         <div class="sec-h">${t('basics')}</div>
         <div class="sec">
@@ -800,6 +817,9 @@ export function installAdmin(ctx) {
           <div class="presets">${SIZE_PRESETS.map(([label, v]) => `<button data-act="size-preset" data-v="${v}">${label}</button>`).join('')}<button data-act="size-preset" data-v="">${t('oneSize')}</button></div>
         </div>
         <div class="sec-f">${t('sizesHint')}</div>
+        ${editSizes(e).length ? `<div class="sec-h">${t('fitTitle')}</div>
+        <div class="chips sub">${FITS.map((v) => `<button class="chip${e.fit === v ? ' on' : ''}" data-act="fit-set" data-v="${v}" aria-pressed="${e.fit === v}">${t(v === 'small' ? 'fitSmall' : v === 'large' ? 'fitLarge' : 'fitUsual')}</button>`).join('')}</div>
+        <div class="sec-f">${esc(fitSeen(e))}</div>` : ''}
 
         <div class="sec-h">${t('colors')}</div>
         <div class="sec">${colors}
@@ -842,6 +862,7 @@ export function installAdmin(ctx) {
       if (box) box.innerHTML = chartTable(S.cedit.size_chart);
       return;
     }
+    if (path === 'gedit.product_id') { render(); return; }
     if (path === 'adm.news.text') {
       const c = document.getElementById('news-count');
       if (c) c.textContent = `${S.adm.news.text.length} / ${LIMITS.news}`;
@@ -896,6 +917,7 @@ export function installAdmin(ctx) {
   A['ph-del'] = (d) => {
     const [u] = S.edit.photos.splice(Number(d.i), 1);
     S.edit.colors.forEach((c) => { c.photos = c.photos.filter((x) => x !== u); });
+    S.edit.model_photos = S.edit.model_photos.filter((x) => x !== u);
     TG.haptic.tap();
     render();
   };
@@ -909,6 +931,14 @@ export function installAdmin(ctx) {
     TG.haptic.sel();
     render();
   };
+  A['ph-worn'] = (d) => {
+    const u = S.edit.photos[Number(d.i)];
+    const list = S.edit.model_photos;
+    if (u) S.edit.model_photos = list.includes(u) ? list.filter((x) => x !== u) : [...list, u];
+    TG.haptic.sel();
+    render();
+  };
+  A['fit-set'] = (d) => { S.edit.fit = d.v; TG.haptic.sel(); render(); };
   A['size-preset'] = (d) => { S.edit.sizesText = d.v; render(); };
   A['col-add'] = (d) => {
     if (S.edit.colors.some((c) => c.hex === d.hex)) return;
@@ -959,7 +989,7 @@ export function installAdmin(ctx) {
       colors: e.colors.map((c) => ({ ...c, hex: c.hex.toLowerCase() })),
       photos: e.photos, in_stock: !!e.in_stock, visible: !!e.visible, is_new: !!e.is_new,
       track_stock: !!e.track_stock,
-      stock: {},
+      stock: {}, fit: e.fit, model_photos: e.model_photos,
     };
     if (product.track_stock) {
       for (const k of variantKeys(product)) product.stock[k] = Math.min(LIMITS.stock, num(e.stock[k]));
@@ -1287,6 +1317,10 @@ export function installAdmin(ctx) {
       <div class="sec">${promos}</div>
       <div class="sec-f">${t('promoHint')}</div>
 
+      <div class="sec-h">${t('gifts')}</div>
+      <div class="sec">${giftRows()}</div>
+      <div class="sec-f">${t('giftsHint')}</div>
+
       <div class="sec-h">${t('remindTitle')}</div>
       <div class="chips sub">${hours}</div>
       <div class="sec-f">${t('remindHint', m.carts)}</div>
@@ -1492,6 +1526,92 @@ export function installAdmin(ctx) {
       <div class="sec-f">${t('staffHint')}</div>`;
   };
   A['set-opt'] = (d) => { S.sedit[d.k] = d.v; TG.haptic.sel(); render(); };
+
+  // ---------- gifts for the sum of an order (saved at once, like the zones) ----------
+  const giftList = () => S.adm.data.settings.gifts || [];
+  // What the owner should know about a gift: how many are left, or that buyers do not see it.
+  function giftSub(g) {
+    const item = giftItem(g, S.adm.data.products);
+    if (!item) return `<span class="warn-in">${t('giftGone')}</span>`;
+    if (!item.tracked) return t('giftNoCount');
+    const p = S.adm.data.products.find((x) => x.id === g.product_id);
+    return t('giftLeft', totalStock(p));
+  }
+  function giftRows() {
+    const list = giftList();
+    return `${list.length ? list.map((g, i) => {
+      const p = g.product_id && S.adm.data.products.find((x) => x.id === g.product_id);
+      const photo = p ? photosFor(p, p.colors?.[0]?.hex)[0] : '';
+      return `<button class="row" data-act="adm-gift" data-i="${i}"><div class="row-img gift-img">${photo ? `<img src="${esc(photo)}" alt="" loading="lazy">` : icon.gift}</div>
+        <div class="row-main"><div class="row-title">${esc(L(p || g, 'name') || '—')}</div><div class="row-sub">${t('giftFromS', money(g.from))} · ${giftSub(g)}</div></div>${icon.chev}</button>`;
+    }).join('') : `<div class="kv"><span class="muted">${t('giftsNone')}</span></div>`}
+      ${list.length < LIMITS.gifts ? `<button class="opt-row-btn" data-act="adm-gift" data-i="-1">${icon.plus}${t('giftAdd')}</button>` : ''}`;
+  }
+  A['adm-gift'] = (d) => {
+    const i = Number(d.i);
+    const g = giftList()[i];
+    let n = giftList().length + 1;
+    while (giftList().some((x) => x.id === `g${n}`)) n += 1;
+    S.gedit = g ? { ...g, from: String(g.from), product_id: String(g.product_id || '') } : { id: `g${n}`, from: '', product_id: '', name_uz: '', name_ru: '' };
+    go('adm_gift', { i: g ? i : -1 });
+  };
+  V.adm_gift = {
+    title: (r) => t(r.i >= 0 ? 'giftEdit' : 'giftNew'),
+    html(r) {
+      const g = S.gedit;
+      // Only things without sizes: nobody could tell which size to put in.
+      const ps = S.adm.data.products.filter((p) => String(p.id) === g.product_id || (p.visible && !p.sizes?.length));
+      const left = (p) => (p.track_stock ? ` · ${t('giftLeft', totalStock(p))}` : p.in_stock ? '' : ` · ${t('out')}`);
+      const own = Number(g.product_id) ? giftItem({ ...g, product_id: Number(g.product_id) }, S.adm.data.products) : true;
+      return `<h1 class="page-title">${t(r.i >= 0 ? 'giftEdit' : 'giftNew')}</h1>
+        <div class="sec">
+          ${field(`${t('giftFrom')}, ${t('cur')}`, 'gedit.from', g.from, 'inputmode="numeric" placeholder="500000" maxlength="9"')}
+          <label class="field"><span>${t('giftWhat')}</span><select class="in" data-bind="gedit.product_id">
+            <option value="">${t('giftText')}</option>
+            ${ps.map((p) => `<option value="${p.id}"${String(p.id) === g.product_id ? ' selected' : ''}>${esc(L(p, 'name'))} · ${fmt(p.price)}${left(p)}</option>`).join('')}
+          </select></label>
+          ${g.product_id ? '' : `${field(t('giftNameUz'), 'gedit.name_uz', g.name_uz, 'maxlength="60" placeholder="Paypoq, 1 juft"')}
+          ${field(t('giftNameRu'), 'gedit.name_ru', g.name_ru, 'maxlength="60" placeholder="Носки, 1 пара"')}`}
+        </div>
+        ${own ? '' : `<div class="sec-f warn-text">${t('giftGone')}</div>`}
+        <div class="sec-f">${t('giftWhatHint')}</div>
+        ${r.i >= 0 ? `<div class="sec" style="margin-top:24px"><button class="opt-row-btn" style="color:var(--destr)" data-act="del-gift">${icon.trash}${t('del')}</button></div>` : ''}`;
+    },
+    main: () => ({ text: t('save'), onClick: saveGift, progress: S.saving }),
+  };
+  async function saveGifts(gifts) {
+    const { settings } = await api.call('admin.save_settings', { settings: { ...S.adm.data.settings, gifts } });
+    S.adm.data.settings = settings;
+    if (S.sedit) S.sedit.gifts = settings.gifts; // keep the other unsaved settings as they are
+    await reloadCatalog();
+  }
+  async function saveGift() {
+    if (S.saving) return;
+    const g = S.gedit;
+    const item = { id: g.id, from: num(g.from), product_id: Number(g.product_id) || null, name_uz: g.name_uz, name_ru: g.name_ru };
+    const others = giftList().filter((_, k) => k !== cur().i);
+    const bad = !item.from ? 'giftFromErr' : others.some((x) => x.from === item.from) ? 'giftDupErr'
+      : !item.product_id && !String(item.name_uz).trim() && !String(item.name_ru).trim() ? 'giftNameErr' : '';
+    if (bad) { TG.haptic.err(); toast(t(bad)); return; }
+    S.saving = true;
+    ctx.updateMain();
+    try {
+      await saveGifts([...others, item]);
+      S.saving = false;
+      TG.haptic.ok();
+      toast(t('saved'));
+      back();
+    } catch (e) { S.saving = false; ctx.updateMain(); fail(e); }
+  }
+  A['del-gift'] = async () => {
+    if (!(await TG.confirmBox(t('giftDelConfirm')))) return;
+    const i = cur().i;
+    try {
+      await saveGifts(giftList().filter((_, k) => k !== i));
+      toast(t('saved'));
+      back();
+    } catch (e) { fail(e); }
+  };
 
   // ---------- delivery zones (saved at once, apart from the other settings) ----------
   function editZone(i) {

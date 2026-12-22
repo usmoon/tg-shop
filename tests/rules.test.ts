@@ -584,3 +584,106 @@ Deno.test('the time to pay: the setting, the deadline in the messages, the remin
   assert(srv.orderText(gone, 'ru').includes('Отменён (не оплачен в срок)'));
   assert(srv.canceledText({ ...gone, canceled_by: 'buyer' }, 'ru').includes('Покупатель отменил'));
 });
+
+// ---------------------------------------------------------------- v11: gifts, size hint, card photos, additions
+const scarf = { ...bag, id: 3, name_ru: 'Шарф', name_uz: 'Sharf', track_stock: true, stock: { '#111111|': 0, '#eeeeee|': 1 }, colors: shirt.colors.map((c) => ({ ...c, photos: [] })), photos: ['https://x/s.jpg'] };
+const gifts = [{ id: 'g2', from: 200000, product_id: 3 }, { id: 'g1', from: 100000, name_ru: 'Носки' }];
+
+Deno.test('gifts are cleaned the same way on both sides', () => {
+  const messy = [...gifts, { id: 'g1', from: '300 000', name_uz: 'Kepka' }, { from: 100000, name_ru: 'Та же сумма' }, { from: 0, name_ru: 'Без суммы' }];
+  const [a, b] = sides.map(([, m]) => (m as Any).cleanSettings({ gifts: messy }).gifts);
+  assertEquals(a, b);
+  assertEquals(a, [
+    { id: 'g1', from: 100000, product_id: null, name_uz: 'Носки', name_ru: 'Носки' },
+    { id: 'g2', from: 200000, product_id: 3, name_uz: '', name_ru: '' },
+    { id: 'g3', from: 300000, product_id: null, name_uz: 'Kepka', name_ru: 'Kepka' },
+  ]);
+  assertEquals(sides.map(([, m]) => (m as Any).cleanSettings({ gifts: [null, 'x', { from: 5 }] }).gifts), [[], []]);
+  assertEquals(sides.map(([, m]) => (m as Any).cleanSettings({}).gifts), [[], []]);
+});
+
+Deno.test('the order gets the highest gift it has reached and the shop still has', () => {
+  for (const [name, m] of sides) {
+    const s = { ...settings, gifts: (m as Any).cleanGifts(gifts) };
+    const make = (products: Any[], over: Any = {}, promo: Any = null, customer: Any = {}) => (m as Any).buildOrder(products, s, body(over, customer), clock, promo);
+    // 2 × 100 000 + 50 000
+    const o = make([shirt, bag, scarf], { gift: 'g2' });
+    assertEquals([o.gift.id, o.gift.name_ru, o.gift.color.hex, o.gift.key, o.gift.tracked, o.gift.photo], ['g2', 'Шарф', '#eeeeee', '#eeeeee|', true, 'https://x/s.jpg'], name);
+    assertEquals([o.items.length, o.subtotal, o.total], [2, 250000, 280000], name);
+    // The scarf has run out, is hidden, or got sizes: the lower gift goes instead, and the buyer is told first.
+    for (const gone of [{ ...scarf, stock: {} }, { ...scarf, visible: false }, { ...scarf, sizes: ['M'] }]) {
+      assertEquals(make([shirt, bag, gone]).gift.name_ru, 'Носки', name);
+      assertEquals(code(() => make([shirt, bag, gone], { gift: 'g2' })), 'stale', name);
+    }
+    // The buyer takes the last scarf: there is none left to give.
+    const last = make([shirt, bag, scarf], { items: [...body().items, { id: 3, color: '#eeeeee', qty: 1 }] });
+    assertEquals(last.gift.id, 'g1', name);
+    // The promo code counts, as for free delivery.
+    const promo = { code: 'MINUS', kind: 'amount', value: 60000, min_total: 0, max_uses: null, used: 0, until: null, active: true };
+    assertEquals(make([shirt, bag, scarf], { gift: 'g1' }, promo, { promo: 'MINUS' }).gift.id, 'g1', name);
+    // Below the first level.
+    const small = { items: [{ id: 2, qty: 1 }] };
+    assertEquals([make([bag, scarf], { ...small, gift: null }).gift, code(() => make([bag, scarf], { ...small, gift: 'g1' }))], [null, 'stale'], name);
+  }
+  assertEquals(web.buildOrder([shirt, bag, scarf], { ...settings, gifts }, body(), clock).gift, (srv as Any).buildOrder([shirt, bag, scarf], { ...settings, gifts }, body(), clock).gift);
+});
+
+Deno.test('the gift is in the messages and in the Excel file', async () => {
+  const s = { ...settings, gifts: web.cleanGifts(gifts) };
+  const o = { ...web.buildOrder([shirt, bag, scarf], s, body(), clock), id: 1009, tg_user_id: 5, created_at: '2026-12-22T10:00:00Z', paid: false, admin_msgs: [] } as Any;
+  const team = (srv as Any).orderText(o, 'ru', true);
+  assert(team.includes('🎁 Подарок: Шарф (Белый)'), team);
+  assert((srv as Any).orderText(o, 'uz').includes('🎁 Sovg‘a: Sharf (Oq)'));
+  assert(!(srv as Any).orderText({ ...o, gift: null }, 'ru').includes('🎁'));
+  assert((srv as Any).buyerNewText(o, s).includes('🎁 Подарок: Шарф (Белый)'));
+  assert((srv as Any).canceledText({ ...o, items: [], status: 'canceled', canceled_by: 'buyer' }, 'ru').includes('📦'), 'the scarf went back to the stock');
+  const { unzipSync, strFromU8 } = await import('npm:fflate@0.8');
+  const sheet = strFromU8(unzipSync((srv as Any).ordersXlsx([o], 'ru'))['xl/worksheets/sheet1.xml']);
+  assert(sheet.includes('Подарок: Шарф (Белый)'), sheet);
+});
+
+Deno.test('size hint and photos on a model are cleaned the same way on both sides', () => {
+  const messy = { ...shirt, fit: 'small', model_photos: ['https://x/b2.jpg', 'https://other/1.jpg'] };
+  for (const [name, m] of sides) {
+    const c = (m as Any).cleanProduct(messy);
+    assertEquals([c.fit, c.model_photos], ['small', ['https://x/b2.jpg']], name);
+    assertEquals([(m as Any).cleanProduct({ ...messy, sizes: [] }).fit, (m as Any).cleanProduct({ ...messy, fit: 'x', model_photos: 'y' }).fit], ['', ''], name);
+    assertEquals((m as Any).cleanProduct(shirt).model_photos, [], name);
+  }
+});
+
+Deno.test('the size hint names real neighbouring sizes', () => {
+  const p = (fit: string, sizes: string[], over: Any = {}) => ({ visible: true, in_stock: true, track_stock: false, colors: [], sizes, fit, ...over });
+  const h = (x: Any) => x && [x.usual, x.take];
+  assertEquals(web.fitHint(p('', ['S', 'M'])), null);
+  assertEquals(web.fitHint(p('small', [])), null);
+  assertEquals(h(web.fitHint(p('small', ['S', 'M', 'L', 'XL']))), ['M', 'L']);
+  assertEquals(h(web.fitHint(p('small', ['XL', 'L', 'M', 'S']))), ['M', 'L'], 'the order of the list does not matter');
+  assertEquals(h(web.fitHint(p('large', ['S', 'M', 'L']))), ['M', 'S']);
+  assertEquals(h(web.fitHint(p('small', ['S', 'M', 'L']), 'L')), ['M', 'L']);
+  assertEquals(h(web.fitHint(p('small', ['S', 'M', 'L']), 'S')), ['XS', 'S'], 'a neighbour the product does not have');
+  assertEquals(h(web.fitHint(p('large', ['2XL', 'XL']), 'XL')), ['2XL', 'XL'], 'in the spelling of the product');
+  assertEquals(h(web.fitHint(p('small', ['28', '30', '32', '36']), '32')), ['30', '32']);
+  assertEquals(h(web.fitHint(p('small', ['28', '30', '32', '36']), '36')), ['', ''], 'too far to say');
+  assertEquals(h(web.fitHint(p('small', ['44–46', '48–50']))), ['', '']);
+  // Only one size is left: the hint is about the size that can be bought.
+  assertEquals(h(web.fitHint(p('small', ['S', 'M', 'L', 'XL'], { track_stock: true, stock: { '|XL': 1 } }))), ['L', 'XL']);
+});
+
+Deno.test('the card photo: the thing or the thing on a person; the switch needs both kinds', () => {
+  const p = { ...shirt, model_photos: ['https://x/b1.jpg'] };
+  assertEquals([web.cardPhoto(p, '#111111'), web.cardPhoto(p, '#111111', 'model')], ['https://x/b2.jpg', 'https://x/b1.jpg']);
+  assertEquals([web.cardPhoto(shirt), web.cardPhoto(shirt, '', 'model')], ['https://x/b1.jpg', 'https://x/b1.jpg'], 'nothing marked: the first photo');
+  assertEquals(web.cardPhoto({ photos: [], colors: [] }), '');
+  assertEquals([[shirt], [shirt, p], [{ ...shirt, model_photos: shirt.photos }]].map((ps) => web.hasBothPhotos(ps as Any)), [false, true, false]);
+});
+
+Deno.test('what to add to the order: bought together, other categories in turn, cheaper first', () => {
+  const g = (id: number, category_id: number, price: number, over: Any = {}) => ({ id, category_id, price, visible: true, in_stock: true, track_stock: false, sizes: [], colors: [], ...over });
+  const ps = [g(1, 1, 500), g(2, 1, 100), g(3, 2, 90), g(4, 2, 50), g(5, 3, 70), g(6, 3, 10, { in_stock: false }), g(7, 4, 900)];
+  const ids = (cart: number[], bt = {}, max = 8) => web.addOns(ps as Any, cart.map((id) => ({ id })) as Any, bt, max).map((p: Any) => p.id);
+  assertEquals(ids([1]), [4, 5, 7, 3, 2]);
+  assertEquals(ids([1], { 1: [7, 6, 1] }), [7, 4, 5, 3, 2], 'bought together first, never sold out or already in the cart');
+  assertEquals(ids([1], {}, 2), [4, 5]);
+  assertEquals(ids([1, 2, 3, 4, 5, 7]), []);
+});
