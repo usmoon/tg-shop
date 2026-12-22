@@ -332,3 +332,15 @@ Deno.test('favourite and summary functions are closed to the public key', async 
   await assertRejects(() => rpc(db, 'shop_take_price_drops', 1), Error, 'permission denied');
   await assertRejects(() => rpc(db, 'shop_claim_digest', '2026-12-22'), Error, 'permission denied');
 });
+
+Deno.test('an order keeps its delivery zone; a zone with a term has no delivery day', async () => {
+  const db = await freshDb();
+  const p = await product(db, {});
+  const zone = { id: 'z2', name_uz: 'Viloyat', name_ru: 'Область', slots: false, days_min: 1, days_max: 2 };
+  const r = await rpc(db, 'shop_place_order', order(7, [line(p, '#111111|M')], { zone, delivery_date: null, delivery_slot: '' }));
+  assertEquals(r.order.zone, zone);
+  assertEquals([r.order.delivery_date, r.order.delivery_slot], [null, '']);
+  const plain = await rpc(db, 'shop_place_order', order(7, [line(p, '#111111|L')], { zone: null }));
+  assertEquals(plain.order.zone, null);
+  assertEquals(plain.order.delivery_slot, '10:00 – 14:00');
+});

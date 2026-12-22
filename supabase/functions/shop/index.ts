@@ -16,8 +16,8 @@
 //   WEBAPP_URL          https address of the mini app (GitHub Pages)
 //   APP_LINK            optional, e.g. https://t.me/MyShopBot/shop — default https://t.me/<bot> (Main Mini App)
 // "Verify JWT" must be OFF for this function (Telegram does not send a JWT).
-// The database needs supabase/schema.sql (v4): stock, order functions, staff, promo codes, buyers, news,
-// favourites for lower prices, the morning summary.
+// The database needs supabase/schema.sql (v5): stock, order functions, staff, promo codes, buyers, news,
+// favourites for lower prices, the morning summary, delivery zones.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
@@ -58,6 +58,10 @@ export class Fail extends Error {
 
 // ---------------------------------------------------------------- texts
 type Lang = 'uz' | 'ru';
+const span = (min: number, max: number) => (min === max ? `${min}` : `${min}–${max}`);
+// 1 день, 2 дня, 5 дней, 21 день…
+const ruDays = (n: number) => (n % 10 === 1 && n % 100 !== 11 ? 'день'
+  : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? 'дня' : 'дней');
 const TX = {
   uz: {
     cur: 'so‘m',
@@ -76,6 +80,9 @@ const TX = {
     buyerNew: (id: number, total: string) =>
       `✅ Buyurtmangiz №${id} qabul qilindi!\nJami: <b>${total}</b>\n\nTez orada siz bilan bog‘lanamiz.`,
     buyerWhen: (when: string) => `\n🗓 Yetkazib berish: ${when} (taxminiy, menejer aniqlaydi)`,
+    buyerTerm: (term: string) => `\n🗓 Yetkazib berish muddati: ${term} (jo‘natganimizda xabar beramiz)`,
+    days: (min: number, max: number) => `${span(min, max)} kun`,
+    term: 'Muddat',
     buyerCard: (card: string, owner: string) =>
       `\n\n💳 To‘lov uchun karta: <code>${card}</code>${owner ? ` (${owner})` : ''}\nO‘tkazmadan so‘ng chekni shu yerga yuboring.`,
     buyerAgree: (svc: string) => `\n\n💳 ${svc}: menejer siz bilan bog‘lanib, to‘lovni kelishadi. Hozircha pul yechilmagan.`,
@@ -141,7 +148,7 @@ const TX = {
     periods: { today: 'bugun', '7d': '7 kun', '30d': '30 kun', all: 'butun davr' } as Record<string, string>,
     yes: 'Ha', no: 'Yo‘q',
     payShort: { cash: 'Naqd', card: 'Karta', click: 'Click', payme: 'Payme' } as Record<string, string>,
-    xHead: ['№', 'Sana', 'Holat', 'To‘langan', 'Xaridor', 'Telefon', 'Telegram', 'Olish usuli', 'Manzil', 'Yetkazish kuni', 'Vaqt',
+    xHead: ['№', 'Sana', 'Holat', 'To‘langan', 'Xaridor', 'Telefon', 'Telegram', 'Olish usuli', 'Hudud', 'Manzil', 'Yetkazish kuni', 'Vaqt',
       'To‘lov', 'Mahsulotlar', 'Soni', 'Mahsulotlar summasi', 'Chegirma', 'Promokod', 'Yetkazib berish', 'Jami', 'Kuryer', 'Izoh', 'Baho', 'Fikr'],
   },
   ru: {
@@ -161,6 +168,9 @@ const TX = {
     buyerNew: (id: number, total: string) =>
       `✅ Ваш заказ №${id} принят!\nИтого: <b>${total}</b>\n\nМы скоро свяжемся с вами.`,
     buyerWhen: (when: string) => `\n🗓 Доставка: ${when} (предварительно, менеджер уточнит)`,
+    buyerTerm: (term: string) => `\n🗓 Срок доставки: ${term} (сообщим, когда отправим заказ)`,
+    days: (min: number, max: number) => `${span(min, max)} ${ruDays(max)}`,
+    term: 'Срок',
     buyerCard: (card: string, owner: string) =>
       `\n\n💳 Карта для оплаты: <code>${card}</code>${owner ? ` (${owner})` : ''}\nПосле перевода отправьте чек сюда.`,
     buyerAgree: (svc: string) => `\n\n💳 ${svc}: менеджер свяжется с вами и согласует оплату. Деньги пока не списаны.`,
@@ -226,7 +236,7 @@ const TX = {
     periods: { today: 'сегодня', '7d': '7 дней', '30d': '30 дней', all: 'всё время' } as Record<string, string>,
     yes: 'Да', no: 'Нет',
     payShort: { cash: 'Наличные', card: 'Карта', click: 'Click', payme: 'Payme' } as Record<string, string>,
-    xHead: ['№', 'Дата', 'Статус', 'Оплачен', 'Покупатель', 'Телефон', 'Telegram', 'Получение', 'Адрес', 'День доставки', 'Время',
+    xHead: ['№', 'Дата', 'Статус', 'Оплачен', 'Покупатель', 'Телефон', 'Telegram', 'Получение', 'Зона', 'Адрес', 'День доставки', 'Время',
       'Оплата', 'Товары', 'Кол-во', 'Сумма товаров', 'Скидка', 'Промокод', 'Доставка', 'Итого', 'Курьер', 'Комментарий', 'Оценка', 'Отзыв'],
   },
 };
@@ -237,12 +247,12 @@ export const STATUSES = ['new', 'accepted', 'shipping', 'done', 'canceled'];
 export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
-  waits: 30, chart: 1500, news: 800, review: 1000, favs: 100,
+  waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
 };
 const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
-  'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock',
+  'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock', 'zones',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
 export const DIGEST_HOURS = [0, 8, 9, 10, 12];
@@ -366,14 +376,46 @@ export function cleanSettings(s: Row) {
     else if (k === 'remind_hours') out[k] = REMIND_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else if (k === 'digest_hour') out[k] = DIGEST_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else if (k === 'low_stock') out[k] = LOW_STOCK.includes(Number(s[k])) ? Number(s[k]) : 2;
+    else if (k === 'zones') out[k] = cleanZones(s[k]);
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
   return out;
 }
-export function deliveryCost(s: Row, method: string, subtotal: number) {
+// Delivery zones (see js/shared.js): each has its own price, "free from" sum, and slots or a term in days.
+export function cleanZones(list: unknown) {
+  const out: Row[] = [];
+  const ids = new Set<string>();
+  for (const z of (Array.isArray(list) ? list : []).slice(0, LIMITS.zones) as Row[]) {
+    if (!z || typeof z !== 'object') continue;
+    const name_uz = str(z.name_uz, 60) || str(z.name_ru, 60);
+    const name_ru = str(z.name_ru, 60) || name_uz;
+    if (!name_uz) continue;
+    let id = /^[a-z0-9]{1,12}$/.test(String(z.id ?? '')) ? String(z.id) : '';
+    if (!id || ids.has(id)) {
+      let n = out.length + 1;
+      while (ids.has(`z${n}`)) n += 1;
+      id = `z${n}`;
+    }
+    ids.add(id);
+    const slots = z.slots === true;
+    const min = slots ? 0 : Math.min(LIMITS.zoneDays, Math.max(1, int(z.days_min)));
+    const max = slots ? 0 : Math.min(LIMITS.zoneDays, Math.max(min, int(z.days_max)));
+    out.push({ id, name_uz, name_ru, price: int(z.price), free_from: int(z.free_from), slots, days_min: min, days_max: max });
+  }
+  return out;
+}
+export const zonesOf = (s: Row): Row[] => (Array.isArray(s?.zones) ? s.zones : []);
+export function zoneFor(s: Row, id: unknown) {
+  const zones = zonesOf(s);
+  return zones.find((z) => z.id === id) || zones[0] || null;
+}
+export const needsSlot = (method: string, zone: Row | null) => method === 'pickup' || !zone || !!zone.slots;
+
+export function deliveryCost(s: Row, method: string, subtotal: number, zoneId: unknown = null) {
   if (method === 'pickup') return 0;
-  const price = int(s.delivery_price);
-  const freeFrom = int(s.free_from);
+  const zone = zoneFor(s, zoneId);
+  const price = int(zone ? zone.price : s.delivery_price);
+  const freeFrom = int(zone ? zone.free_from : s.free_from);
   return freeFrom && subtotal >= freeFrom ? 0 : price;
 }
 export function paymentsFor(s: Row) {
@@ -458,13 +500,19 @@ export function buildOrder(products: Row[], settings: Row, body: Row, clock = de
   const customer_name = str(c.name, 80);
   const phone = normalizePhone(c.phone);
   const address = delivery === 'courier' ? str(c.address, 300) : '';
+  let zone: Row | null = null;
+  if (delivery === 'courier' && zonesOf(settings).length) {
+    zone = zonesOf(settings).find((z) => z.id === c.zone) || null;
+    if (!zone) throw new Fail('zone');
+  }
+  const withSlot = needsSlot(delivery, zone);
   const loc = c.location;
   const location = loc && Number.isFinite(loc.lat) && Number.isFinite(loc.lon) && Math.abs(loc.lat) <= 90 && Math.abs(loc.lon) <= 180
     ? { lat: Math.round(loc.lat * 1e6) / 1e6, lon: Math.round(loc.lon * 1e6) / 1e6 } : null;
   if (!customer_name) throw new Fail('name');
   if (!phone) throw new Fail('phone');
   if (delivery === 'courier' && address.length < 3 && !location) throw new Fail('address');
-  if (!slotOpen(c.date, c.slot, clock)) throw new Fail('slot');
+  if (withSlot && !slotOpen(c.date, c.slot, clock)) throw new Fail('slot');
   const subtotal = lines.reduce((a, l) => a + l.price * l.qty, 0);
   const code = cleanCode(c.promo);
   if (code) {
@@ -472,14 +520,16 @@ export function buildOrder(products: Row[], settings: Row, body: Row, clock = de
     if (why) throw new Fail(why);
   }
   const discount = code ? promoDiscount(promo, subtotal) : 0;
-  const delivery_price = deliveryCost(settings, delivery, subtotal - discount);
+  const delivery_price = deliveryCost(settings, delivery, subtotal - discount, zone?.id);
   return {
     lang: body.lang === 'ru' ? 'ru' : 'uz',
     nonce: /^[\w-]{8,64}$/.test(String(body.nonce || '')) ? String(body.nonce) : null,
     customer_name, phone, delivery, address, comment: str(c.comment, 500), payment,
-    delivery_date: c.date, delivery_slot: c.slot, contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
+    delivery_date: withSlot ? c.date : null, delivery_slot: withSlot ? c.slot : '',
+    contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
     items: lines, subtotal, delivery_price, total: subtotal - discount + delivery_price, status: 'new',
     promo_code: code || null, discount,
+    zone: zone ? { id: zone.id, name_uz: zone.name_uz, name_ru: zone.name_ru, slots: zone.slots, days_min: zone.days_min, days_max: zone.days_max } : null,
   };
 }
 
@@ -631,6 +681,23 @@ async function rpc(fn: string, args: Row): Promise<Row> {
 
 // ---------------------------------------------------------------- order messages
 const pick = (row: Row, field: string, l: Lang) => row?.[`${field}_${l}`] || row?.[`${field}_${l === 'uz' ? 'ru' : 'uz'}`] || '';
+// The term of a delivery zone without a day to choose ("2–4 дня"); '' for other orders.
+const zoneTerm = (o: Row, l: Lang) =>
+  (o.delivery === 'courier' && o.zone && !o.zone.slots && o.zone.days_max
+    ? tx(l).days(Number(o.zone.days_min) || 1, Number(o.zone.days_max)) : '');
+// Price, sizes and colours of a product, for a channel post or a shared card.
+export function productFacts(p: Row, l: Lang) {
+  const T = tx(l);
+  return [
+    `💰 <b>${fmt(p.price)} ${T.cur}</b>${p.old_price > p.price ? ` <s>${fmt(p.old_price)}</s>` : ''}`,
+    p.sizes?.length ? `📏 ${h(p.sizes.join(' · '))}` : '',
+    p.colors?.length ? `🎨 ${h(p.colors.map((c: Row) => pick(c, 'name', l)).filter(Boolean).join(', '))}` : '',
+  ].filter(Boolean);
+}
+// The card a buyer sends to a friend: name, price, sizes, colours and the shop's name.
+export function shareCaption(p: Row, l: Lang, shopName: string) {
+  return `<b>${h(pick(p, 'name', l))}</b>\n${productFacts(p, l).join('\n')}${shopName ? `\n\n🛍 ${h(shopName)}` : ''}`;
+}
 const dmy = (d: string) => (d ? d.split('-').reverse().join('.') : '');
 const mapLink = (p: Row) => `https://maps.google.com/?q=${p.lat},${p.lon}`;
 
@@ -649,9 +716,9 @@ export function orderText(o: Row, l: Lang, fresh = false) {
     `👤 ${who}`,
     `📞 ${h(o.phone)}`,
     `💬 ${T.contact[o.contact_method === 'telegram' ? 'telegram' : 'phone']}`,
-    o.delivery === 'pickup' ? `🏬 ${T.pickup}` : `🚚 ${T.courier}: ${h(o.address || '—')}`,
+    o.delivery === 'pickup' ? `🏬 ${T.pickup}` : `🚚 ${T.courier}${o.zone ? ` (${h(pick(o.zone, 'name', l))})` : ''}: ${h(o.address || '—')}`,
     o.location ? `📍 <a href="${mapLink(o.location)}">${T.map}</a>` : '',
-    o.delivery_date ? `🗓 ${dmy(o.delivery_date)} · ${h(o.delivery_slot)}` : '',
+    o.delivery_date ? `🗓 ${dmy(o.delivery_date)} · ${h(o.delivery_slot)}` : zoneTerm(o, l) ? `🗓 ${T.term}: ${zoneTerm(o, l)}` : '',
     `💳 ${T.pay[o.payment as keyof typeof T.pay] ?? o.payment}`,
     o.comment ? `💬 ${h(o.comment)}` : '',
     o.status === 'shipping' && o.courier ? `🛵 ${T.courier}: ${h(o.courier.name)} · ${h(o.courier.phone)}` : '',
@@ -1086,13 +1153,14 @@ export function ordersXlsx(os: Row[], l: Lang) {
     rows.push([
       o.id, tashkentTime(o.created_at), T.st[o.status as keyof typeof T.st] ?? o.status, o.paid ? T.yes : T.no,
       o.customer_name, o.phone, o.tg_username ? `@${o.tg_username}` : String(o.tg_user_id),
-      o.delivery === 'pickup' ? T.pickup : T.courier, o.address, o.delivery_date ? dmy(o.delivery_date) : '', o.delivery_slot,
+      o.delivery === 'pickup' ? T.pickup : T.courier, o.delivery === 'courier' && o.zone ? pick(o.zone, 'name', l) : '',
+      o.address, o.delivery_date ? dmy(o.delivery_date) : zoneTerm(o, l), o.delivery_slot,
       T.payShort[o.payment] ?? o.payment, items, (o.items as Row[]).reduce((a, i) => a + Number(i.qty || 0), 0),
       o.subtotal, o.discount || 0, o.promo_code || '', o.delivery_price, o.total,
       o.courier ? `${o.courier.name} ${o.courier.phone}` : '', o.comment, o.rating ?? '', o.rating_comment || '',
     ]);
   }
-  return xlsx(rows, [7, 16, 14, 10, 20, 16, 16, 13, 28, 13, 15, 11, 50, 8, 14, 11, 12, 12, 14, 24, 28, 8, 30], [14, 15, 17, 18],
+  return xlsx(rows, [7, 16, 14, 10, 20, 16, 16, 13, 16, 28, 13, 15, 11, 50, 8, 14, 11, 12, 12, 14, 24, 28, 8, 30], [15, 16, 18, 19],
     l === 'ru' ? 'Заказы' : 'Buyurtmalar');
 }
 const periodSince = (period: unknown) => {
@@ -1111,6 +1179,7 @@ async function notifyBuyerNew(o: Row, s: Row) {
   const T = tx(o.lang);
   let msg = T.buyerNew(o.id, `${fmt(o.total)} ${T.cur}`);
   if (o.delivery_date) msg += T.buyerWhen(`${dmy(o.delivery_date)}, ${o.delivery_slot}`);
+  else if (zoneTerm(o, o.lang)) msg += T.buyerTerm(`${h(pick(o.zone, 'name', o.lang))} · ${zoneTerm(o, o.lang)}`);
   if (o.payment === 'card' && s.card_number) msg += T.buyerCard(h(s.card_number), h(s.card_owner));
   if (o.payment === 'click' || o.payment === 'payme') msg += T.buyerAgree(o.payment === 'click' ? 'Click' : 'Payme');
   const r = await send(o.tg_user_id, msg, {}, 3);
@@ -1278,7 +1347,7 @@ async function onCallback(q: Row) {
 // ---------------------------------------------------------------- mini app API
 const ORDER_FIELDS_BUYER =
   'id, created_at, items, subtotal, delivery_price, total, status, delivery, address, payment, paid, courier, delivery_date, delivery_slot, ' +
-  'contact_method, promo_code, discount, rating, rating_comment';
+  'contact_method, promo_code, discount, rating, rating_comment, zone';
 const MANAGER_ACTIONS = ['admin.data', 'admin.orders', 'admin.order', 'admin.set_status', 'admin.retry_notice'];
 
 async function onAction(user: Row, age: number, b: Row) {
@@ -1286,7 +1355,33 @@ async function onAction(user: Row, age: number, b: Row) {
   const role = await roleOf(user.id);
   if (action === 'me') {
     const c = await touchCustomer(user, b.lang);
-    return { admin: !!role, role, news: c?.news !== false };
+    const bot = APP_LINK ? '' : await getBotUsername();
+    return { admin: !!role, role, news: c?.news !== false, app_link: APP_LINK || (bot ? `https://t.me/${bot}` : null) };
+  }
+
+  // Share a product with a friend: a prepared message (photo, price, a button that opens the product)
+  // that the mini app hands to Telegram's chat picker (WebApp.shareMessage). link is for older apps.
+  if (action === 'share') {
+    const { data: p } = await db.from('products').select('*').eq('id', Number(b.id)).maybeSingle();
+    if (!p || !p.visible) throw new Fail('not_found', 404);
+    const l: Lang = b.lang === 'ru' ? 'ru' : 'uz';
+    const s = await getSettings();
+    const link = await appLink(`p_${p.id}`);
+    const caption = shareCaption(p, l, s.shop_name || '');
+    const reply_markup = { inline_keyboard: [[{ text: tx(l).openProduct, url: link }]] };
+    const id = `p${p.id}-${Date.now().toString(36)}`;
+    const photo = String(p.photos?.[0] ?? '');
+    const result = /^https:\/\/.+\.jpe?g(\?.*)?$/i.test(photo) // an inline photo must be a JPEG
+      ? { type: 'photo', id, photo_url: photo, thumbnail_url: photo, caption, parse_mode: 'HTML', reply_markup }
+      : {
+        type: 'article', id, title: pick(p, 'name', l), description: `${fmt(p.price)} ${tx(l).cur}`, reply_markup,
+        input_message_content: { message_text: caption, parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
+      };
+    const r = await tg('savePreparedInlineMessage', {
+      user_id: user.id, result, allow_user_chats: true, allow_group_chats: true, allow_channel_chats: true,
+    });
+    if (!r.ok) console.error('share', r.description);
+    return { prepared: r.ok ? r.result.id : null, link };
   }
 
   // The cart is kept on the server only to remind about it later.
@@ -1631,11 +1726,7 @@ async function onAction(user: Row, age: number, b: Row) {
         return `<b>${h(pick(p, 'name', l))}</b>${d ? `\n${h(d.length > descMax ? d.slice(0, descMax - 1) + '…' : d)}` : ''}`;
       });
       const T = tx(langs[0]);
-      const facts = [
-        `💰 <b>${fmt(p.price)} ${T.cur}</b>${p.old_price ? ` <s>${fmt(p.old_price)}</s>` : ''}`,
-        p.sizes?.length ? `📏 ${h(p.sizes.join(' · '))}` : '',
-        p.colors?.length ? `🎨 ${h(p.colors.map((c: Row) => pick(c, 'name', langs[0])).filter(Boolean).join(', '))}` : '',
-      ].filter(Boolean);
+      const facts = productFacts(p, langs[0]);
       const caption = `${blocks.join('\n\n')}\n\n${facts.join('\n')}`;
       const btnText = langs.length > 1 ? `${tx('uz').orderBtn} / ${tx('ru').orderBtn.replace('🛒 ', '')}` : T.orderBtn;
       const reply_markup = { inline_keyboard: [[{ text: btnText, url: await appLink(`p_${p.id}`) }]] };

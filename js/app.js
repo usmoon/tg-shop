@@ -7,7 +7,7 @@ import { icon } from './icons.js';
 import {
   deliveryCost, variantQty, sizesFor, colorsFor, available, photosFor, SLOTS, deliveryClock, slotOpen,
   paymentsFor, normalizePhone, LIMITS, vkey, parseSizeChart, promoDiscount, cleanCode,
-  SORTS, emptyFilter, filterCount, facets, applyFilter, compareSizes, cleanFavs,
+  SORTS, emptyFilter, filterCount, facets, applyFilter, compareSizes, cleanFavs, zonesOf, zoneFor, needsSlot,
 } from './shared.js';
 import { installAdmin } from './admin.js';
 import { CONFIG } from './config.js';
@@ -80,7 +80,7 @@ function errText(e) {
     promo: 'promoBad', promo_used: 'promoUsed', promo_min: 'promoMinErr', rated: 'rateAlready', bad_rating: 'rateAlready',
     in_stock: 'waitInStock', news_limit: 'newsLimit', news_busy: 'newsBusy', news_text: 'newsText', news_test: 'newsTestFail',
     promo_code: 'promoCodeErr', promo_value: 'promoValueErr', promo_exists: 'promoExists', export_send: 'exportFail',
-    demo_export: 'demoExport', digest_send: 'digestFail', demo_digest: 'demoDigest',
+    demo_export: 'demoExport', digest_send: 'digestFail', demo_digest: 'demoDigest', zone: 'needZone',
   };
   if (m === 'auth') return TG.inTg ? t('sessionOld') : t('openInTg');
   if (known[m]) return t(known[m]);
@@ -488,6 +488,31 @@ A.fav = (d, el) => {
   else el.outerHTML = heartBtn(id);
 };
 
+// Share a product: in Telegram a card with the photo and an "open" button goes through the chat picker;
+// older Telegram apps get Telegram's share link, a browser its share sheet or a copied link.
+A.share = async (d) => {
+  const p = prod(d.id);
+  if (!p || S.sharing) return;
+  S.sharing = true;
+  TG.haptic.tap();
+  try {
+    let link = '';
+    if (!api.isDemo && TG.inTg) {
+      const r = await api.call('share', { id: p.id, lang: lang() }).catch(() => null);
+      if (r?.prepared && TG.shareMessage(r.prepared, () => toast(t('shareSent')))) return;
+      link = r?.link || '';
+    }
+    if (!link) link = S.appLink ? `${S.appLink}?startapp=p_${p.id}` : `${location.origin}${location.pathname}?startapp=p_${p.id}`;
+    const text = `${L(p, 'name')} — ${money(p.price)}`;
+    if (TG.inTg) { TG.openLink(`https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}`); return; }
+    if (navigator.share) { await navigator.share({ title: L(p, 'name'), text, url: link }).catch(() => {}); return; }
+    if (await TG.copyText(link)) toast(t('linkCopied'));
+    else TG.alertBox(link); // no clipboard: show the link to copy by hand
+  } finally {
+    S.sharing = false;
+  }
+};
+
 A.quick = (d) => {
   const p = prod(d.id);
   if (!available(p)) return;
@@ -583,13 +608,18 @@ function sheetHTML(p, descOpen, chartOpen) {
   else btn = `<button class="primary" data-act="sheet-add">${t('toCart')} · ${sel.size ? esc(sel.size) : money(p.price)}</button>`;
   const note = !ok || !p.track_stock ? '' : left === null ? t('sizesInStock') : left <= 2 ? t('leftN', left) : t('inStockN', left);
   const facts = [];
-  if (s.delivery_price) facts.push(t('deliveryFact', money(s.delivery_price)) + (s.free_from ? `. ${t('freeFromFact', money(s.free_from))}` : ''));
+  const zones = zonesOf(s);
+  if (zones.length) {
+    const low = Math.min(...zones.map((z) => z.price));
+    facts.push(low ? t('deliveryFromFact', money(low)) : t('freeReached'));
+  } else if (s.delivery_price) facts.push(t('deliveryFact', money(s.delivery_price)) + (s.free_from ? `. ${t('freeFromFact', money(s.free_from))}` : ''));
   if (s.pickup_address) facts.push(`${t('pickupFact')}: ${esc(s.pickup_address)}`);
   return `
     <div class="gal-wrap">
       <div class="gal">${shown.map((u) => (u ? `<img src="${esc(u)}" alt="">` : `<div class="noimg-big">${icon.image}</div>`)).join('')}</div>
       ${shown.length > 1 ? `<div class="dots">${shown.map((_, i) => `<i class="${i === (sel.photo || 0) ? 'on' : ''}"></i>`).join('')}</div>` : ''}
       ${off ? `<span class="badge sale">−${off}%</span>` : p.is_new ? `<span class="badge">${t('isNew')}</span>` : ''}
+      <button class="round share" data-act="share" data-id="${p.id}" aria-label="${t('share')}">${icon.share}</button>
       <button class="round close" data-act="sheet-close" aria-label="${t('close')}">${icon.x}</button>
     </div>
     <div class="ph-head">
@@ -743,7 +773,11 @@ V.cart = {
     }
     const s = settings();
     const sub = subtotal();
-    const ff = Number(s.free_from) || 0;
+    // With zones: the zone of this checkout or the last order (else the first) tells the price and "free from".
+    const zones = zonesOf(s);
+    const z = zones.length ? zoneFor(s, S.form.zone || readJSON(KEY.profile, {})?.zone) : null;
+    const price = z ? z.price : Number(s.delivery_price) || 0;
+    const ff = (z ? z.free_from : Number(s.free_from)) || 0;
     const rows = lines.map((l) => {
       const c = colorOf(l.p, l.color);
       const meta = [c && L(c, 'name'), l.size].filter(Boolean).join(' · ');
@@ -762,9 +796,10 @@ V.cart = {
         ${l.ok ? `<div class="qty"><button data-act="qty" data-key="${esc(l.key)}" data-d="-1" aria-label="${l.qty > 1 ? t('less') : t('remove')}">−</button><span>${l.qty}</span><button data-act="qty" data-key="${esc(l.key)}" data-d="1" aria-label="${t('more')}"${l.qty >= Math.min(LIMITS.qty, l.left) ? ' disabled' : ''}>+</button></div>` : ''}
       </div>`;
     }).join('');
-    const free = ff && s.delivery_price
-      ? `<div class="freebar"><p>${sub >= ff ? t('freeReached') : t('leftForFree', money(ff - sub))}</p><div class="bar"><i style="width:${Math.min(100, Math.round((sub / ff) * 100))}%"></i></div></div>`
-      : `<p>${s.delivery_price ? t('cartHint') : t('freeReached')}</p>`;
+    const where = z && zones.length > 1 ? ` <small>${esc(t('freeForZone', L(z, 'name')))}</small>` : '';
+    const free = ff && price
+      ? `<div class="freebar"><p>${sub >= ff ? t('freeReached') : t('leftForFree', money(ff - sub))}${where}</p><div class="bar"><i style="width:${Math.min(100, Math.round((sub / ff) * 100))}%"></i></div></div>`
+      : `<p>${price || zones.some((x) => x.price) ? t('cartHint') : t('freeReached')}</p>`;
     const blocked = lines.some((l) => !l.ok);
     return `${pageTitle(t('cart'))}${rows}
       <div class="cart-total"><div class="jami">${t('total')} · ${money(sub)}</div>${free}</div>
@@ -814,12 +849,15 @@ function startCheckout() {
   const clock = deliveryClock();
   const f = S.form;
   const date = f.date && openSlot(f.date) ? f.date : clock.tomorrow;
+  const zones = zonesOf(s);
+  const zoneOk = (id) => (zones.some((z) => z.id === id) ? id : null);
   S.form = {
     name: f.name || saved.name || [u?.first_name, u?.last_name].filter(Boolean).join(' '),
     phone: f.phone || saved.phone || '',
     address: f.address || saved.address || '',
     comment: f.comment || '',
     delivery: f.delivery === 'pickup' && s.pickup_address ? 'pickup' : 'courier',
+    zone: zoneOk(f.zone) || zoneOk(saved.zone) || (zones.length === 1 ? zones[0].id : null),
     payment: paymentsFor(s).includes(f.payment) ? f.payment : 'cash',
     date,
     slot: f.slot && slotOpen(date, f.slot, clock) ? f.slot : openSlot(date),
@@ -842,11 +880,17 @@ function promoNow(sub = subtotal()) {
   if (!pr || sub < (Number(pr.min_total) || 0)) return 0;
   return promoDiscount(pr, sub);
 }
+// The zone the buyer chose (null for pickup, without zones, or while no zone is chosen).
+function chosenZone(f = S.form) {
+  return f.delivery === 'courier' ? zonesOf(settings()).find((z) => z.id === f.zone) || null : null;
+}
+const zoneMissing = (f = S.form) => f.delivery === 'courier' && zonesOf(settings()).length > 0 && !chosenZone(f);
 function totals() {
   const sub = subtotal();
   const disc = promoNow(sub);
-  const del = deliveryCost(settings(), S.form.delivery, sub - disc);
-  return { sub, disc, del, total: sub - disc + del };
+  const missing = zoneMissing();
+  const del = missing ? 0 : deliveryCost(settings(), S.form.delivery, sub - disc, S.form.zone);
+  return { sub, disc, del, total: sub - disc + del, missing };
 }
 function promoHTML(sub) {
   const pr = S.promo;
@@ -865,8 +909,11 @@ V.checkout = {
   html() {
     const f = S.form;
     const s = settings();
-    const { sub, disc, del, total } = totals();
+    const { sub, disc, del, total, missing } = totals();
     const courierPrice = deliveryCost(s, 'courier', sub - disc);
+    const zones = zonesOf(s);
+    const zone = chosenZone(f);
+    const withSlot = needsSlot(f.delivery, zone);
     const bad = S.bad || {};
     const clock = deliveryClock();
     const minDate = SLOTS.some((x) => slotOpen(clock.today, x, clock)) ? clock.today : clock.tomorrow;
@@ -882,15 +929,19 @@ V.checkout = {
         ${TG.canRequestPhone() ? `<button class="opt-row-btn" data-act="share-phone">${icon.phone}${t('sharePhone')}</button>` : ''}
       </div>
       <div class="sec-h">${t('receive')}</div>
-      <div class="sec" role="radiogroup">
-        ${opt('delivery', 'courier', f.delivery === 'courier', t('courier'), courierPrice ? money(courierPrice) : t('free'))}
+      <div class="sec${bad.zone ? ' bad-sec' : ''}" role="radiogroup">
+        ${zones.length ? zones.map((z) => {
+          const cost = deliveryCost(s, 'courier', sub - disc, z.id);
+          const how = z.slots ? t('zoneSlots') : t('daysN', z.days_min, z.days_max);
+          return opt('zone', z.id, f.delivery === 'courier' && f.zone === z.id, t('zoneOpt', L(z, 'name')), `${cost ? money(cost) : t('free')} · ${how}`);
+        }).join('') : opt('delivery', 'courier', f.delivery === 'courier', t('courier'), courierPrice ? money(courierPrice) : t('free'))}
         ${s.pickup_address ? opt('delivery', 'pickup', f.delivery === 'pickup', t('pickup'), `${s.pickup_address} · ${t('free')}`) : ''}
       </div>
       ${f.delivery === 'courier' ? `<div class="sec" style="margin-top:12px">
         <label class="field${bad.address ? ' bad' : ''}"><span>${f.location ? t('addressOptional') : t('address')}</span><textarea rows="2" data-bind="form.address" placeholder="${t('addressPh')}" autocomplete="street-address" maxlength="300">${esc(f.address)}</textarea></label>
         ${geo}
       </div>` : ''}
-      <div class="sec-h">${f.delivery === 'pickup' ? t('whenPickup') : t('when')}</div>
+      ${withSlot ? `<div class="sec-h">${f.delivery === 'pickup' ? t('whenPickup') : t('when')}</div>
       <div class="sec${bad.slot ? ' bad-sec' : ''}">
         <label class="field"><span>${t('date')}</span><input class="in" type="date" data-bind="form.date" value="${esc(f.date)}" min="${minDate}" max="${clock.last}"></label>
         <div role="radiogroup">${SLOTS.map((x, i) => {
@@ -898,7 +949,8 @@ V.checkout = {
           return opt('slot', x, f.slot === x && open, x, open ? t(`slot${i}`) : t('slotPast'), open ? '' : ' disabled');
         }).join('')}</div>
       </div>
-      <div class="sec-f">${t('whenHint')}</div>
+      <div class="sec-f">${t('whenHint')}</div>` : `<div class="sec-h">${t('zoneTerm')}</div>
+      <div class="sec"><div class="zone-term">${esc(t('zoneTermText', `${L(zone, 'name')} · ${t('daysN', zone.days_min, zone.days_max)}`))}</div></div>`}
       <div class="sec-h">${t('contactWay')}</div>
       <div class="sec" role="radiogroup">
         ${opt('contact', 'phone', f.contact !== 'telegram', t('byPhone'), t('byPhoneSub'))}
@@ -917,7 +969,7 @@ V.checkout = {
         ${promoHTML(sub)}
         <div class="sum-row"><span>${t('goods')} · ${cartCount()}</span><span>${money(sub)}</span></div>
         ${disc ? `<div class="sum-row disc"><span>${t('discount')} · ${esc(S.promo.code)}</span><span>−${money(disc)}</span></div>` : ''}
-        <div class="sum-row"><span>${t('delivery')}</span><span>${del ? money(del) : t('free')}</span></div>
+        <div class="sum-row"><span>${t('delivery')}</span><span>${missing ? '—' : del ? money(del) : t('free')}</span></div>
         <div class="sum-row total"><span>${t('total')}</span><span>${money(total)}</span></div>
       </div></div>
       <label class="consent${bad.consent ? ' bad' : ''}"><input type="checkbox" data-bind="form.consent"${f.consent ? ' checked' : ''}>
@@ -951,6 +1003,7 @@ A['promo-off'] = () => { S.promo = null; TG.haptic.sel(); render(); };
 A.setf = (d, el) => {
   if (el.disabled) return;
   S.form[d.k] = d.v;
+  if (d.k === 'zone') { S.form.delivery = 'courier'; if (S.bad) delete S.bad.zone; }
   TG.haptic.sel();
   render();
 };
@@ -987,25 +1040,28 @@ async function submitOrder() {
   if (S.sending) return;
   const f = S.form;
   const phone = normalizePhone(f.phone);
+  const zone = chosenZone(f);
+  const withSlot = needsSlot(f.delivery, zone);
   const bad = {
     name: !f.name.trim(),
     phone: !phone,
+    zone: zoneMissing(f),
     address: f.delivery === 'courier' && f.address.trim().length < 3 && !f.location,
-    slot: !slotOpen(f.date, f.slot),
+    slot: withSlot && !slotOpen(f.date, f.slot),
     consent: !f.consent,
   };
-  const first = ['name', 'phone', 'address', 'slot', 'consent'].find((k) => bad[k]);
+  const first = ['name', 'phone', 'zone', 'address', 'slot', 'consent'].find((k) => bad[k]);
   if (first) {
     S.bad = bad;
     TG.haptic.err();
     render();
-    toast(t({ name: 'needName', phone: 'needPhone', address: 'needAddress', slot: 'needSlot', consent: 'needConsent' }[first]));
+    toast(t({ name: 'needName', phone: 'needPhone', zone: 'needZone', address: 'needAddress', slot: 'needSlot', consent: 'needConsent' }[first]));
     root.querySelector('.bad, .bad-sec')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     return;
   }
   S.bad = {};
   f.phone = phone;
-  localStorage.setItem(KEY.profile, JSON.stringify({ name: f.name.trim(), phone, address: f.address.trim(), contact: f.contact, consent: true }));
+  localStorage.setItem(KEY.profile, JSON.stringify({ name: f.name.trim(), phone, address: f.address.trim(), contact: f.contact, consent: true, zone: f.zone || null }));
   // The same key for every retry of this cart: a lost answer and a second tap still make one order.
   let nonce = localStorage.getItem(KEY.nonce);
   if (!nonce) { nonce = crypto.randomUUID(); localStorage.setItem(KEY.nonce, nonce); }
@@ -1020,11 +1076,15 @@ async function submitOrder() {
       nonce,
       customer: {
         name: f.name, phone, delivery: f.delivery, address: f.address, comment: f.comment, payment: f.payment,
-        date: f.date, slot: f.slot, contact: f.contact, location: f.delivery === 'courier' ? f.location : null,
+        date: withSlot ? f.date : '', slot: withSlot ? f.slot : '', contact: f.contact,
+        location: f.delivery === 'courier' ? f.location : null, zone: zone ? zone.id : null,
         promo: promoNow() ? S.promo.code : '',
       },
     });
-    S.lastOrder = { ...res, payment: f.payment, date: f.date, slot: f.slot };
+    S.lastOrder = {
+      ...res, payment: f.payment, date: withSlot ? f.date : null, slot: f.slot,
+      term: withSlot ? '' : `${L(zone, 'name')} · ${t('daysN', zone.days_min, zone.days_max)}`,
+    };
     S.cart = [];
     saveCart();
     dropNonce();
@@ -1051,6 +1111,10 @@ async function submitOrder() {
       S.catalog = await api.loadCatalog().catch(() => S.catalog);
       S.stack = [{ name: 'cart' }];
       render(0);
+    } else if (e.message === 'zone') {
+      S.form.zone = null;
+      S.catalog = await api.loadCatalog().catch(() => S.catalog);
+      render();
     } else if (e.message === 'slot') {
       S.form.date = deliveryClock().tomorrow;
       S.form.slot = openSlot(S.form.date);
@@ -1078,7 +1142,7 @@ V.done = {
     return `<div class="done"><div class="done-ic">${icon.check}</div>
       <h2>${t('thanks')}</h2>
       <p class="muted">${t('orderNo', o.id)} · ${money(o.total)}</p>
-      ${o.date ? `<p class="muted">${t('deliveryWhen')}: ${esc(dmy(o.date))} · ${esc(o.slot)}</p>` : ''}
+      ${o.date ? `<p class="muted">${t('deliveryWhen')}: ${esc(dmy(o.date))} · ${esc(o.slot)}</p>` : o.term ? `<p class="muted">${t('zoneTerm')}: ${esc(o.term)}</p>` : ''}
       <p class="muted">${t('thanksHint')}</p>${card}
       <button class="secondary" data-act="tab" data-v="profile">${t('myOrders')}</button></div>`;
   },
@@ -1101,8 +1165,9 @@ function orderCard(o) {
     return `<div>${esc(L(i, 'name'))}${meta ? ` · ${esc(meta)}` : ''} × ${i.qty}</div>`;
   }).join('');
   const rows = [
-    o.delivery_date ? `🗓 ${esc(dmy(o.delivery_date))} · ${esc(o.delivery_slot)}` : '',
-    o.delivery === 'pickup' ? `🏬 ${t('pickup')}` : o.address ? `🚚 ${esc(o.address)}` : '',
+    o.delivery_date ? `🗓 ${esc(dmy(o.delivery_date))} · ${esc(o.delivery_slot)}`
+      : o.delivery === 'courier' && o.zone && !o.zone.slots ? `🗓 ${t('zoneTerm')}: ${t('daysN', o.zone.days_min, o.zone.days_max)}` : '',
+    o.delivery === 'pickup' ? `🏬 ${t('pickup')}` : o.address || o.zone ? `🚚 ${[o.zone && esc(L(o.zone, 'name')), o.address && esc(o.address)].filter(Boolean).join(' · ')}` : '',
     o.payment ? `💳 ${t(`pay_${o.payment}`)}` : '',
   ].filter(Boolean).map((x) => `<div>${x}</div>`).join('');
   const courier = o.status === 'shipping' && o.courier
@@ -1290,13 +1355,17 @@ async function boot() {
   localStorage.removeItem('shop_fav_v1');
   render();
   const sp = TG.startParam();
-  if (/^p_\d+$/.test(sp) && prod(sp.slice(2)) && S.stack.length === 1) openProduct(sp.slice(2));
+  if (/^p_\d+$/.test(sp) && S.stack.length === 1) {
+    if (prod(sp.slice(2))?.visible) openProduct(sp.slice(2));
+    else toast(t('noProduct'));
+  }
   else if (sp === 'cart' && S.stack.length === 1) openTab('cart');
   api.boughtTogether().then((bt) => { S.bt = bt; if (S.sheet) renderSheet(); }).catch(() => {});
   api.call('me', { lang: lang() }).then((r) => {
     S.admin = !!r.admin;
     S.role = r.role || (r.admin ? 'owner' : null);
     S.news = r.news ?? null;
+    S.appLink = r.app_link || null;
     // Links from the team's Telegram messages: o_<id> opens the order, rs_<id> the stock of a product.
     if (S.admin && /^o_\d+$/.test(sp)) admin.openOrder(Number(sp.slice(2)));
     else if (S.admin && S.role === 'owner' && /^rs_\d+$/.test(sp)) admin.openStock(Number(sp.slice(3)));

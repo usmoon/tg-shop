@@ -14,12 +14,12 @@ export const STATUSES = ['new', 'accepted', 'shipping', 'done', 'canceled'];
 export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
-  waits: 30, chart: 1500, news: 800, review: 1000, favs: 100,
+  waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
 };
 export const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
-  'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock',
+  'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock', 'zones',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
 // Morning summary for the owners: the Tashkent hour it comes at (0 = off) and what counts as "running out".
@@ -181,15 +181,52 @@ export function cleanSettings(s) {
     else if (k === 'remind_hours') out[k] = REMIND_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else if (k === 'digest_hour') out[k] = DIGEST_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else if (k === 'low_stock') out[k] = LOW_STOCK.includes(Number(s[k])) ? Number(s[k]) : 2;
+    else if (k === 'zones') out[k] = cleanZones(s[k]);
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
   return out;
 }
 
-export function deliveryCost(settings, method, subtotal) {
+// ---------- delivery zones ----------
+// Without zones the courier costs settings.delivery_price everywhere (free from settings.free_from).
+// With zones the buyer picks one (Tashkent, the region, other regions…): each has its own price, its own
+// "free from" sum and either a day and time the buyer chooses (slots) or a term in days.
+export function cleanZones(list) {
+  const out = [];
+  const ids = new Set();
+  for (const z of (Array.isArray(list) ? list : []).slice(0, LIMITS.zones)) {
+    if (!z || typeof z !== 'object') continue;
+    const name_uz = str(z.name_uz, 60) || str(z.name_ru, 60);
+    const name_ru = str(z.name_ru, 60) || name_uz;
+    if (!name_uz) continue;
+    let id = /^[a-z0-9]{1,12}$/.test(String(z.id ?? '')) ? String(z.id) : '';
+    if (!id || ids.has(id)) {
+      let n = out.length + 1;
+      while (ids.has(`z${n}`)) n += 1;
+      id = `z${n}`;
+    }
+    ids.add(id);
+    const slots = z.slots === true;
+    const min = slots ? 0 : Math.min(LIMITS.zoneDays, Math.max(1, int(z.days_min)));
+    const max = slots ? 0 : Math.min(LIMITS.zoneDays, Math.max(min, int(z.days_max)));
+    out.push({ id, name_uz, name_ru, price: int(z.price), free_from: int(z.free_from), slots, days_min: min, days_max: max });
+  }
+  return out;
+}
+export const zonesOf = (settings) => (Array.isArray(settings?.zones) ? settings.zones : []);
+// The zone for a price shown before the buyer picks one: the chosen zone, else the first.
+export function zoneFor(settings, id) {
+  const zones = zonesOf(settings);
+  return zones.find((z) => z.id === id) || zones[0] || null;
+}
+// True when the buyer chooses the day and the time (pickup, no zones, or a zone with slots).
+export const needsSlot = (method, zone) => method === 'pickup' || !zone || zone.slots;
+
+export function deliveryCost(settings, method, subtotal, zoneId = null) {
   if (method === 'pickup') return 0;
-  const price = int(settings.delivery_price);
-  const freeFrom = int(settings.free_from);
+  const zone = zoneFor(settings, zoneId);
+  const price = int(zone ? zone.price : settings.delivery_price);
+  const freeFrom = int(zone ? zone.free_from : settings.free_from);
   return freeFrom && subtotal >= freeFrom ? 0 : price;
 }
 export function paymentsFor(settings) {
@@ -268,13 +305,19 @@ export function buildOrder(products, settings, body, clock = deliveryClock(), pr
   const customer_name = str(c.name, 80);
   const phone = normalizePhone(c.phone);
   const address = delivery === 'courier' ? str(c.address, 300) : '';
+  let zone = null;
+  if (delivery === 'courier' && zonesOf(settings).length) {
+    zone = zonesOf(settings).find((z) => z.id === c.zone) || null;
+    if (!zone) throw new Error('zone');
+  }
+  const withSlot = needsSlot(delivery, zone);
   const loc = c.location;
   const location = loc && Number.isFinite(loc.lat) && Number.isFinite(loc.lon) && Math.abs(loc.lat) <= 90 && Math.abs(loc.lon) <= 180
     ? { lat: Math.round(loc.lat * 1e6) / 1e6, lon: Math.round(loc.lon * 1e6) / 1e6 } : null;
   if (!customer_name) throw new Error('name');
   if (!phone) throw new Error('phone');
   if (delivery === 'courier' && address.length < 3 && !location) throw new Error('address');
-  if (!slotOpen(c.date, c.slot, clock)) throw new Error('slot');
+  if (withSlot && !slotOpen(c.date, c.slot, clock)) throw new Error('slot');
   const subtotal = lines.reduce((a, l) => a + l.price * l.qty, 0);
   const code = cleanCode(c.promo);
   if (code) {
@@ -282,14 +325,16 @@ export function buildOrder(products, settings, body, clock = deliveryClock(), pr
     if (why) throw new Error(why);
   }
   const discount = code ? promoDiscount(promo, subtotal) : 0;
-  const delivery_price = deliveryCost(settings, delivery, subtotal - discount);
+  const delivery_price = deliveryCost(settings, delivery, subtotal - discount, zone?.id);
   return {
     lang: body.lang === 'ru' ? 'ru' : 'uz',
     nonce: /^[\w-]{8,64}$/.test(String(body.nonce || '')) ? String(body.nonce) : null,
     customer_name, phone, delivery, address, comment: str(c.comment, 500), payment,
-    delivery_date: c.date, delivery_slot: c.slot, contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
+    delivery_date: withSlot ? c.date : null, delivery_slot: withSlot ? c.slot : '',
+    contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
     items: lines, subtotal, delivery_price, total: subtotal - discount + delivery_price, status: 'new',
     promo_code: code || null, discount,
+    zone: zone ? { id: zone.id, name_uz: zone.name_uz, name_ru: zone.name_ru, slots: zone.slots, days_min: zone.days_min, days_max: zone.days_max } : null,
   };
 }
 

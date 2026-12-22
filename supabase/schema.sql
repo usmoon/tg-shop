@@ -302,12 +302,12 @@ begin
     raise exception 'stale';
   end if;
   insert into public.orders (tg_user_id, tg_username, nonce, lang, customer_name, phone, delivery, address, comment, payment,
-      items, subtotal, delivery_price, total, delivery_date, delivery_slot, contact_method, location, promo_code, discount)
+      items, subtotal, delivery_price, total, delivery_date, delivery_slot, contact_method, location, promo_code, discount, zone)
   values (uid, o->>'tg_username', o->>'nonce', coalesce(o->>'lang', 'uz'), o->>'customer_name', o->>'phone', o->>'delivery',
       coalesce(o->>'address', ''), coalesce(o->>'comment', ''), o->>'payment', o->'items',
       (o->>'subtotal')::int, (o->>'delivery_price')::int, (o->>'total')::int,
       nullif(o->>'delivery_date', '')::date, coalesce(o->>'delivery_slot', ''), coalesce(o->>'contact_method', 'phone'),
-      nullif(o->'location', 'null'::jsonb), nullif(o->>'promo_code', ''), disc)
+      nullif(o->'location', 'null'::jsonb), nullif(o->>'promo_code', ''), disc, nullif(o->'zone', 'null'::jsonb))
   returning * into saved;
   return jsonb_build_object('order', to_jsonb(saved), 'stock', moved, 'duplicate', false);
 end $$;
@@ -570,3 +570,9 @@ grant execute on function public.shop_set_favs(bigint, bigint[]) to service_role
 grant execute on function public.shop_take_price_drops(bigint) to service_role;
 grant execute on function public.shop_digest(timestamptz, timestamptz, int) to service_role;
 grant execute on function public.shop_claim_digest(text) to service_role;
+
+-- ============================================================================================
+-- v5 (safe to run again): delivery zones. The zones themselves live in shop_settings.data.zones
+-- (name, price, "free from" sum, a day and time to choose or a term in days); an order keeps a copy
+-- of the zone it was placed for, so a later change of the zones does not change old orders.
+alter table public.orders add column if not exists zone jsonb;  -- {id, name_uz, name_ru, slots, days_min, days_max}

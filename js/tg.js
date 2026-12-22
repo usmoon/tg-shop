@@ -156,6 +156,12 @@ export function openLink(url) {
   window.open(url, '_blank', 'noopener');
 }
 
+// Bot API 8.0: hand a message prepared by the bot to Telegram's chat picker. False when this app can't.
+export function shareMessage(id, onSent) {
+  if (!inTg || !ver('8.0') || typeof tg.shareMessage !== 'function') return false;
+  try { tg.shareMessage(id, (sent) => { if (sent) onSent?.(); }); return true; } catch { return false; }
+}
+
 export async function copyText(text) {
   try { await navigator.clipboard.writeText(text); return true; } catch { /* webview without clipboard API */ }
   const ta = document.createElement('textarea');

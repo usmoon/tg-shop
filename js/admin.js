@@ -48,6 +48,14 @@ const chartTable = (text) => {
 };
 const dmy = (d) => (d ? String(d).split('-').reverse().join('.') : '');
 const num = (v) => Math.max(0, Math.floor(Number(String(v ?? '').replace(/\D/g, '')) || 0));
+// The term of an order's delivery zone without a day to choose ("2–4 дня"); '' for other orders.
+const zoneTerm = (o) => (o.delivery === 'courier' && o.zone && !o.zone.slots && o.zone.days_max
+  ? t('daysN', o.zone.days_min || 1, o.zone.days_max) : '');
+const zoneSub = (z) => [
+  z.price ? money(z.price) : t('free'),
+  z.slots ? t('zoneSlots') : t('daysN', z.days_min, z.days_max),
+  z.free_from ? t('zoneSubFree', money(z.free_from)) : '',
+].filter(Boolean).join(' · ');
 
 export function installAdmin(ctx) {
   const { S, V, A, render, go, back, cur, toast, esc, errText, spinner, emptyBlock, dateStr, itemsLine, reloadCatalog } = ctx;
@@ -61,10 +69,11 @@ export function installAdmin(ctx) {
   S.edit = null;
   S.cedit = null;
   S.sedit = null;
+  S.zedit = null;
   S.cour = null;
   S.saving = false;
 
-  const adminScreens = ['admin', 'adm_order', 'adm_courier', 'adm_product', 'adm_cat', 'adm_restock', 'adm_promo'];
+  const adminScreens = ['admin', 'adm_order', 'adm_courier', 'adm_product', 'adm_cat', 'adm_restock', 'adm_promo', 'adm_zone'];
   const onAdmin = () => adminScreens.includes(cur().name);
   const isOwner = () => S.role === 'owner';
   const fail = (e) => { TG.haptic.err(); TG.alertBox(errText(e)); };
@@ -172,7 +181,8 @@ export function installAdmin(ctx) {
         <div class="row-main">
           <div class="row-title">№${o.id} · ${esc(o.customer_name)}</div>
           <div class="row-sub">${esc(dateStr(o.created_at))} · ${esc(itemsLine(o))}</div>
-          ${o.delivery_date ? `<div class="row-sub">🗓 ${esc(dmy(o.delivery_date))} · ${esc(o.delivery_slot || '')}</div>` : ''}
+          ${o.delivery_date ? `<div class="row-sub">🗓 ${esc(dmy(o.delivery_date))} · ${esc(o.delivery_slot || '')}</div>`
+            : zoneTerm(o) ? `<div class="row-sub">🗓 ${esc(L(o.zone, 'name'))} · ${esc(zoneTerm(o))}</div>` : ''}
         </div>
         <div class="row-end"><b>${fmt(o.total)}</b><span class="pill st-${o.status}">${t(`st_${o.status}`)}</span>
           ${o.paid ? `<span class="paid-tag on">${t('paid')}</span>` : ''}${warn ? `<span class="warn-tag" title="${t('noticeFailed')}">!</span>` : ''}</div>
@@ -272,9 +282,9 @@ export function installAdmin(ctx) {
         </div>
         <div class="sec-h">${t('receive')}</div>
         <div class="sec">
-          ${kv(t('receive'), o.delivery === 'pickup' ? t('pickup') : t('courier'))}
+          ${kv(t('receive'), o.delivery === 'pickup' ? t('pickup') : o.zone ? t('zoneOpt', L(o.zone, 'name')) : t('courier'))}
           ${kv(t('address'), o.address)}
-          ${o.delivery_date ? kv(t('deliveryWhen'), `${dmy(o.delivery_date)} · ${o.delivery_slot || ''}`) : ''}
+          ${o.delivery_date ? kv(t('deliveryWhen'), `${dmy(o.delivery_date)} · ${o.delivery_slot || ''}`) : zoneTerm(o) ? kv(t('zoneTerm'), zoneTerm(o)) : ''}
           ${mapUrl ? `<button class="opt-row-btn" data-act="adm-open" data-url="${esc(mapUrl)}">${icon.pin}${t('openMap')}</button>` : ''}
           ${courier}
         </div>
@@ -1201,6 +1211,7 @@ export function installAdmin(ctx) {
       `<button class="opt${(s[key] || opts[0][0]) === v ? ' on' : ''}" data-act="set-opt" data-k="${key}" data-v="${v}"><div class="o-main">${label}</div><span class="o-check">${(s[key] || opts[0][0]) === v ? icon.check : ''}</span></button>`).join('');
     const staff = S.adm.data.staff || [];
     const owners = S.adm.data.owners || [];
+    const zones = S.adm.data.settings.zones || [];
     return `
       <div class="sec-h">${t('sShop')}</div>
       <div class="sec">
@@ -1210,11 +1221,19 @@ export function installAdmin(ctx) {
       </div>
       <div class="sec-h">${t('sDelivery')}</div>
       <div class="sec">
-        ${field(`${t('deliveryPrice')}, ${t('cur')}`, 'sedit.delivery_price', s.delivery_price || '', 'inputmode="numeric" placeholder="0"')}
-        ${field(`${t('freeFrom')}, ${t('cur')}`, 'sedit.free_from', s.free_from || '', 'inputmode="numeric" placeholder="0"')}
+        ${zones.length ? '' : `${field(`${t('deliveryPrice')}, ${t('cur')}`, 'sedit.delivery_price', s.delivery_price || '', 'inputmode="numeric" placeholder="0"')}
+        ${field(`${t('freeFrom')}, ${t('cur')}`, 'sedit.free_from', s.free_from || '', 'inputmode="numeric" placeholder="0"')}`}
         ${field(t('pickupAddr'), 'sedit.pickup_address', s.pickup_address || '', 'maxlength="120"')}
       </div>
-      <div class="sec-f">${t('freeFromHint')}</div>
+      <div class="sec-f">${zones.length ? t('pickupHint') : t('freeFromHint')}</div>
+      <div class="sec-h">${t('zones')}</div>
+      <div class="sec">
+        ${zones.length ? zones.map((z, i) => `<button class="row" data-act="adm-zone" data-i="${i}"><div class="row-main">
+          <div class="row-title">${esc(L(z, 'name'))}</div><div class="row-sub">${esc(zoneSub(z))}</div></div>${icon.chev}</button>`).join('')
+          : `<div class="kv"><span class="muted">${t('zonesNone')}</span></div>`}
+        ${zones.length < LIMITS.zones ? `<button class="opt-row-btn" data-act="adm-zone" data-i="-1">${icon.plus}${t('zoneAdd')}</button>` : ''}
+      </div>
+      <div class="sec-f">${t('zonesHint')}</div>
       <div class="sec-h">${t('sPayment')}</div>
       <div class="sec">
         ${field(t('cardNumber'), 'sedit.card_number', s.card_number || '', 'inputmode="numeric" placeholder="8600 …" maxlength="30"')}
@@ -1255,6 +1274,79 @@ export function installAdmin(ctx) {
       <div class="sec-f">${t('staffHint')}</div>`;
   };
   A['set-opt'] = (d) => { S.sedit[d.k] = d.v; TG.haptic.sel(); render(); };
+
+  // ---------- delivery zones (saved at once, apart from the other settings) ----------
+  function editZone(i) {
+    const zones = S.adm.data.settings.zones || [];
+    const z = zones[i];
+    let n = zones.length + 1;
+    while (zones.some((x) => x.id === `z${n}`)) n += 1;
+    S.zedit = z
+      ? { ...z, price: z.price ? String(z.price) : '', free_from: z.free_from ? String(z.free_from) : '',
+        days_min: String(z.days_min || 1), days_max: String(z.days_max || 1) }
+      : { id: `z${n}`, name_uz: '', name_ru: '', price: '', free_from: '', slots: !zones.length, days_min: '2', days_max: '4' };
+    go('adm_zone', { i: z ? i : -1 });
+  }
+  A['adm-zone'] = (d) => editZone(Number(d.i));
+  V.adm_zone = {
+    title: (r) => (r.i >= 0 ? L(S.zedit, 'name') || t('zones') : t('zoneNew')),
+    html(r) {
+      const z = S.zedit;
+      const how = (v, label, sub) => `<button class="opt${z.slots === v ? ' on' : ''}" data-act="zone-how" data-v="${v ? 1 : 0}" role="radio" aria-checked="${z.slots === v}">
+        <div class="o-main"><div>${label}</div><div class="o-sub">${sub}</div></div><span class="o-check">${z.slots === v ? icon.check : ''}</span></button>`;
+      return `<h1 class="page-title">${r.i >= 0 ? esc(L(z, 'name') || t('zones')) : t('zoneNew')}</h1>
+        <div class="sec">
+          ${field(t('zoneNameUz'), 'zedit.name_uz', z.name_uz, 'maxlength="60" placeholder="Toshkent shahri"')}
+          ${field(t('zoneNameRu'), 'zedit.name_ru', z.name_ru, 'maxlength="60" placeholder="Ташкент"')}
+        </div>
+        <div class="sec" style="margin-top:12px">
+          ${field(`${t('zonePrice')}, ${t('cur')}`, 'zedit.price', z.price, 'inputmode="numeric" placeholder="0" maxlength="9"')}
+          ${field(`${t('freeFrom')}, ${t('cur')}`, 'zedit.free_from', z.free_from, 'inputmode="numeric" placeholder="0" maxlength="9"')}
+        </div>
+        <div class="sec-f">${t('zoneFreeHint')}</div>
+        <div class="sec-h">${t('zoneHow')}</div>
+        <div class="sec" role="radiogroup">${how(true, t('zoneSlotsOpt'), t('zoneSlotsSub'))}${how(false, t('zoneDaysOpt'), t('zoneDaysSub'))}</div>
+        ${z.slots ? '' : `<div class="sec" style="margin-top:12px">
+          ${field(t('zoneDaysMin'), 'zedit.days_min', z.days_min, 'inputmode="numeric" maxlength="2"')}
+          ${field(t('zoneDaysMax'), 'zedit.days_max', z.days_max, 'inputmode="numeric" maxlength="2"')}
+        </div>`}
+        ${r.i >= 0 ? `<div class="sec" style="margin-top:24px"><button class="opt-row-btn" style="color:var(--destr)" data-act="del-zone">${icon.trash}${t('del')}</button></div>` : ''}`;
+    },
+    main: () => ({ text: t('save'), onClick: saveZone, progress: S.saving }),
+  };
+  A['zone-how'] = (d) => { S.zedit.slots = d.v === '1'; TG.haptic.sel(); render(); };
+  async function saveZones(zones) {
+    const { settings } = await api.call('admin.save_settings', { settings: { ...S.adm.data.settings, zones } });
+    S.adm.data.settings = settings;
+    if (S.sedit) S.sedit.zones = settings.zones; // keep the other unsaved settings as they are
+    await reloadCatalog();
+  }
+  async function saveZone() {
+    if (S.saving) return;
+    const z = S.zedit;
+    if (!z.name_uz.trim() && !z.name_ru.trim()) { TG.haptic.err(); toast(t('zoneNameErr')); return; }
+    const item = { ...z, price: num(z.price), free_from: num(z.free_from), days_min: num(z.days_min), days_max: num(z.days_max) };
+    const list = [...(S.adm.data.settings.zones || [])];
+    if (cur().i >= 0) list[cur().i] = item; else list.push(item);
+    S.saving = true;
+    ctx.updateMain();
+    try {
+      await saveZones(list);
+      S.saving = false;
+      TG.haptic.ok();
+      toast(t('saved'));
+      back();
+    } catch (e) { S.saving = false; ctx.updateMain(); fail(e); }
+  }
+  A['del-zone'] = async () => {
+    if (!(await TG.confirmBox(t('zoneDelConfirm')))) return;
+    const i = cur().i;
+    try {
+      await saveZones((S.adm.data.settings.zones || []).filter((_, k) => k !== i));
+      toast(t('saved'));
+      back();
+    } catch (e) { fail(e); }
+  };
 
   A['staff-add'] = async () => {
     const id = Number(String(S.adm.staff.id).replace(/\D/g, ''));

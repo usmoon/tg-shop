@@ -5,6 +5,7 @@ const s = (d, extra = '') =>
 export const icon = {
   search: s('<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/>'),
   x: s('<path d="M6 6l12 12M18 6 6 18"/>'),
+  share: s('<path d="M12 15V4"/><path d="m8 8 4-4 4 4"/><path d="M5 13v6a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-6"/>'),
   sliders: s('<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>'),
   back: s('<path d="M15 5l-7 7 7 7"/>'),
   chev: s('<path d="m9 6 6 6-6 6"/>').replace('class="ic"', 'class="ic chev"'),

@@ -192,12 +192,20 @@ function defaults() {
     card_number: '8600 0000 0000 0000', card_owner: 'DEMO',
     channel: '', contact: '', orders_chat: '', post_lang: 'uz', admin_lang: 'uz',
     pay_click: true, pay_payme: true, seller_info: '', remind_hours: 3, digest_hour: 9, low_stock: 2,
+    zones: clone(DEMO_ZONES),
   };
   return {
     categories, products, settings, orders: [], staff: [], seq: { product: 100, category: 100, order: 1000, broadcast: 0 },
     promos: clone(DEMO_PROMOS), waits: [], broadcasts: [], news: true, v3: true,
   };
 }
+
+// Delivery zones of the demo: the city with a day and time to choose, the region and other regions with a term.
+const DEMO_ZONES = [
+  { id: 'z1', name_uz: 'Toshkent shahri', name_ru: 'Ташкент', price: 25000, free_from: 500000, slots: true, days_min: 0, days_max: 0 },
+  { id: 'z2', name_uz: 'Toshkent viloyati', name_ru: 'Ташкентская область', price: 35000, free_from: 0, slots: false, days_min: 1, days_max: 2 },
+  { id: 'z3', name_uz: 'Boshqa viloyatlar', name_ru: 'Другие регионы', price: 45000, free_from: 0, slots: false, days_min: 2, days_max: 4 },
+];
 
 // ---------- localStorage "database" ----------
 const KEY = 'shop_demo_db_v2';
@@ -218,6 +226,8 @@ function load() {
     db.settings.digest_hour = 9;
     db.settings.low_stock = 2;
   }
+  if (db.settings && db.settings.zones === undefined) db.settings.zones = clone(DEMO_ZONES); // saved before the zones
+
   return db;
 }
 function persist() {

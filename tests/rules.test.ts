@@ -270,14 +270,20 @@ Deno.test('the Excel file is a valid .xlsx with the orders', async () => {
     payment: 'click', items: [{ name_uz: 'Ko‘ylak', name_ru: 'Рубашка', size: 'M', color: { name_uz: 'Qora', name_ru: 'Чёрный' }, qty: 2, price: 100000 }],
     subtotal: 200000, discount: 20000, promo_code: 'SALE10', delivery_price: 0, total: 180000, courier: null, comment: '', rating: 5, rating_comment: 'Super',
   };
-  const file = (srv as Any).ordersXlsx([o], 'ru');
+  const zoned = {
+    ...o, id: 1002, delivery_date: null, delivery_slot: '', address: 'Chirchiq',
+    zone: { id: 'z2', name_uz: 'Toshkent viloyati', name_ru: 'Ташкентская область', slots: false, days_min: 1, days_max: 2 },
+  };
+  const file = (srv as Any).ordersXlsx([o, zoned], 'ru');
   const files = unzipSync(file);
   assertEquals(Object.keys(files).sort(), ['[Content_Types].xml', '_rels/.rels', 'xl/_rels/workbook.xml.rels', 'xl/styles.xml', 'xl/workbook.xml', 'xl/worksheets/sheet1.xml']);
   const sheet = strFromU8(files['xl/worksheets/sheet1.xml']);
   assert(sheet.includes('<t xml:space="preserve">Ali &lt;&amp;&gt; &quot;Valiyev&quot;</t>'));
   assert(sheet.includes('<t xml:space="preserve">23.12.2026 03:48</t>'), 'Tashkent time');
   assert(sheet.includes('Рубашка (Чёрный, M) × 2'));
-  assert(sheet.includes('<c r="S2" s="2"><v>180000</v></c>'), 'the total is a number with a thousands separator');
+  assert(sheet.includes('<c r="T2" s="2"><v>180000</v></c>'), 'the total is a number with a thousands separator');
+  assert(sheet.includes('<t xml:space="preserve">Ташкентская область</t>'), 'zone column');
+  assert(sheet.includes('<t xml:space="preserve">1–2 дня</t>'), 'the zone term instead of a delivery day');
   assert(strFromU8(files['xl/workbook.xml']).includes('name="Заказы"'));
 });
 
@@ -358,4 +364,83 @@ Deno.test('the morning summary text: orders, waiting orders, stock grouped by pr
   assert(ru.includes('🔴 Закончились:\n• Рубашка — Чёрный L\n…и ещё 4'));
   const quiet = (srv as Any).digestText({ orders: 0, canceled: 0, revenue: 0, items: 0, customers: 0, waiting: 0, low_n: 0, out_n: 0 }, 'uz', '21.12', 2);
   assertEquals(quiet, '☀️ <b>Kechagi hisobot · 21.12</b>\n🛍 Kecha buyurtma bo‘lmadi.\n\n✅ Qoldiqlar joyida');
+});
+
+// ---------------------------------------------------------------- v5: delivery zones, sharing
+const zones = [
+  { id: 'z1', name_uz: 'Toshkent', name_ru: 'Ташкент', price: 30000, free_from: 500000, slots: true },
+  { id: 'z2', name_uz: 'Viloyat', name_ru: 'Область', price: 40000, free_from: 0, slots: false, days_min: 1, days_max: 2 },
+  { id: 'z3', name_uz: 'Viloyatlar', name_ru: '', price: '55 000', free_from: 1000000, slots: false, days_min: 5, days_max: 2 },
+];
+
+Deno.test('delivery zones are cleaned the same way on both sides', () => {
+  const messy = [
+    ...zones,
+    { id: 'z1', name_uz: 'Dup', price: 1 }, // same id: gets a free one
+    { id: 'BAD ID', name_ru: 'Только рус', price: -5, days_min: 0, days_max: 99 },
+    { name_uz: '', name_ru: '' }, // no name: dropped
+    null,
+    'text',
+  ];
+  const [a, b] = sides.map(([, m]) => (m as Any).cleanSettings({ ...settings, zones: messy }).zones);
+  assertEquals(a, b);
+  assertEquals(a.map((z: Any) => z.id), ['z1', 'z2', 'z3', 'z4', 'z5']);
+  assertEquals(a[0], { id: 'z1', name_uz: 'Toshkent', name_ru: 'Ташкент', price: 30000, free_from: 500000, slots: true, days_min: 0, days_max: 0 });
+  assertEquals([a[2].name_ru, a[2].price, a[2].days_min, a[2].days_max], ['Viloyatlar', 55000, 5, 5], 'name copied, max ≥ min');
+  assertEquals([a[4].name_uz, a[4].price, a[4].days_min, a[4].days_max], ['Только рус', 0, 1, 60], 'term limits');
+  assertEquals(sides.map(([, m]) => (m as Any).cleanSettings({}).zones), [[], []]);
+  const many = Array.from({ length: 12 }, (_, i) => ({ name_uz: `Z${i}` }));
+  assertEquals(sides.map(([, m]) => (m as Any).cleanSettings({ zones: many }).zones.length), [8, 8]);
+});
+
+Deno.test('delivery zones: the price, free delivery and the day to choose follow the zone', () => {
+  const s = { ...settings, zones: web.cleanZones(zones) };
+  for (const [, m] of sides as Any) {
+    assertEquals(m.deliveryCost(s, 'courier', 100000, 'z2'), 40000);
+    assertEquals(m.deliveryCost(s, 'courier', 600000, 'z1'), 0, 'free from the zone sum');
+    assertEquals(m.deliveryCost(s, 'courier', 600000, 'z3'), 55000, 'another zone has its own sum');
+    assertEquals(m.deliveryCost(s, 'courier', 100000, null), 30000, 'before a choice: the first zone');
+    assertEquals(m.deliveryCost(s, 'pickup', 100000, 'z2'), 0);
+    assertEquals(m.deliveryCost(settings, 'courier', 100000, 'z2'), 30000, 'no zones: one price');
+  }
+  const run = (c: Any) => sides.map(([, m]) => code(() => (m as Any).buildOrder([shirt, bag], s, body({}, c), clock)));
+  assertEquals(run({}), ['zone', 'zone'], 'zones but none chosen');
+  assertEquals(run({ zone: 'nope' }), ['zone', 'zone']);
+  assertEquals(run({ zone: 'z1', slot: 'bad' }), ['slot', 'slot'], 'a zone with slots needs the day and time');
+  assertEquals(run({ zone: 'z2', date: '', slot: '' }), ['ok', 'ok'], 'a zone with a term needs no day');
+  assertEquals(run({ delivery: 'pickup', zone: '' }), ['ok', 'ok'], 'pickup needs no zone');
+
+  const [a, b] = sides.map(([, m]) => (m as Any).buildOrder([shirt, bag], s, body({}, { zone: 'z2' }), clock));
+  assertEquals(a, b);
+  assertEquals([a.delivery_price, a.total, a.delivery_date, a.delivery_slot], [40000, 290000, null, '']);
+  assertEquals(a.zone, { id: 'z2', name_uz: 'Viloyat', name_ru: 'Область', slots: false, days_min: 1, days_max: 2 });
+  const town = web.buildOrder([shirt, bag], s, body({}, { zone: 'z1' }), clock);
+  assertEquals([town.delivery_price, town.delivery_date, town.delivery_slot, town.zone?.slots], [30000, '2026-12-23', '10:00 – 14:00', true]);
+  const pick = web.buildOrder([shirt, bag], s, body({}, { delivery: 'pickup', zone: 'z2' }), clock);
+  assertEquals([pick.zone, pick.delivery_price], [null, 0]);
+  const old = web.buildOrder([shirt, bag], settings, body({}, { zone: 'z2' }), clock);
+  assertEquals([old.zone, old.delivery_price, old.delivery_date], [null, 30000, '2026-12-23'], 'without zones nothing changes');
+});
+
+Deno.test('the team message, the buyer card and the share card show the zone', () => {
+  const base = {
+    id: 1003, status: 'new', paid: false, customer_name: 'Ali', phone: '+998901234567', contact_method: 'phone', delivery: 'courier',
+    address: 'Chirchiq', location: null, payment: 'cash', comment: '', courier: null, subtotal: 100000, discount: 0, delivery_price: 40000,
+    total: 140000, items: [{ name_uz: 'Ko‘ylak', name_ru: 'Рубашка', size: 'M', qty: 1, price: 100000 }],
+  };
+  const zoned = { ...base, delivery_date: null, delivery_slot: '', zone: { id: 'z2', name_uz: 'Viloyat', name_ru: 'Область', slots: false, days_min: 2, days_max: 4 } };
+  const ru = srv.orderText(zoned, 'ru');
+  assert(ru.includes('🚚 Курьер (Область): Chirchiq'), ru);
+  assert(ru.includes('🗓 Срок: 2–4 дня'), ru);
+  assert(srv.orderText(zoned, 'uz').includes('🗓 Muddat: 2–4 kun'));
+  const one = srv.orderText({ ...zoned, zone: { ...zoned.zone, days_min: 1, days_max: 1 } }, 'ru');
+  assert(one.includes('Срок: 1 день'), one);
+  const five = srv.orderText({ ...zoned, zone: { ...zoned.zone, days_min: 5, days_max: 5 } }, 'ru');
+  assert(five.includes('Срок: 5 дней'), five);
+  const town = srv.orderText({ ...base, delivery_date: '2026-12-23', delivery_slot: '10:00 – 14:00', zone: { ...zoned.zone, slots: true } }, 'ru');
+  assert(town.includes('🗓 23.12.2026 · 10:00 – 14:00') && !town.includes('Срок'), town);
+
+  const card = (srv as Any).shareCaption({ ...shirt, old_price: 120000 }, 'ru', 'NO.NAME');
+  assertEquals(card, '<b>Рубашка</b>\n💰 <b>100 000 сум</b> <s>120 000</s>\n📏 M · L\n🎨 Чёрный, Белый\n\n🛍 NO.NAME');
+  assert(!(srv as Any).shareCaption({ ...bag, old_price: 40000 }, 'uz', '').includes('<s>'), 'an old price below the price is not shown');
 });
