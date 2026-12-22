@@ -1,5 +1,16 @@
 /* Telegram Mini App storefront — the channel's look: white, black, serif headings (NO.NAME). */
 
+/* Headings: Tinos has the letters of the logo and looks the same on iPhone, Android and computers (Android has no
+   Georgia or Times). Only Latin, with the Uzbek ‘, and Cyrillic are here: 18 KB. Licence: fonts/OFL.txt. */
+@font-face {
+  font-family: Tinos; font-display: swap; src: url("../fonts/tinos-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: Tinos; font-display: swap; src: url("../fonts/tinos-cyrillic.woff2") format("woff2");
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
 :root {
   color-scheme: light;
   --bg: #ffffff;
@@ -22,7 +33,7 @@
   --bg2: var(--field);
   --section: var(--panel);
   --sep: var(--line);
-  --serif: Georgia, "Times New Roman", serif;
+  --serif: Tinos, "Times New Roman", Georgia, serif;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", Roboto, "Segoe UI", Arial, sans-serif;
   --r: 10px;
   --pad: 18px;
@@ -111,7 +122,7 @@ a.btn { text-decoration: none; }
 .hero {
   position: relative; isolation: isolate; overflow: hidden;
   margin: 0 var(--pad); padding: 14px 18px; border-radius: var(--r);
-  min-height: 148px; /* room for a two-line name, so the chips below don't jump */
+  min-height: 160px; /* room for a two-line name, so the chips below don't jump */
   display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 7px;
   background: var(--hero); color: var(--text);
   animation: enter .4s ease-out;
@@ -128,8 +139,8 @@ a.btn { text-decoration: none; }
   color: var(--hint);
 }
 .hero strong {
-  max-width: 72%; overflow-wrap: break-word;
-  font: normal clamp(25px, 7vw, 44px)/1.06 var(--serif); letter-spacing: -.6px; color: var(--text);
+  max-width: 58%; overflow-wrap: break-word; /* off the photo: dark clothes would hide the letters */
+  font: normal clamp(27px, 7.7vw, 48px)/1.04 var(--serif); letter-spacing: -.4px; color: var(--text);
 }
 .hero button {
   display: inline-flex; align-items: center; gap: 10px; min-height: 34px;
@@ -146,7 +157,7 @@ a.btn { text-decoration: none; }
 /* ---------- search & category chips ---------- */
 .search {
   display: flex; align-items: center; gap: 10px;
-  margin: 18px var(--pad) 10px; height: 47px; padding: 0 13px;
+  margin: 12px var(--pad) 10px; height: 47px; padding: 0 13px;
   border: 1px solid var(--line); border-radius: var(--r); background: var(--field); color: var(--hint);
 }
 .search:focus-within { border-color: var(--acc); }
@@ -169,7 +180,6 @@ a.btn { text-decoration: none; }
   border: 1px solid var(--line); font-size: 14px; font-weight: 500; white-space: nowrap;
 }
 .chip.on { background: var(--acc); color: var(--acc-ink); border-color: var(--acc); }
-.chip .cnt { opacity: .7; margin-left: 5px; font-weight: 400; }
 
 /* ---------- product grid ---------- */
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 21px 14px; padding: 0 var(--pad) 8px; }
@@ -210,7 +220,7 @@ a.btn { text-decoration: none; }
 @keyframes pulse { 50% { opacity: .5; } }
 
 /* ---------- page titles, empty states, buttons ---------- */
-.page-title { padding: 18px var(--pad) 16px; font: normal 32px/1.1 var(--serif); letter-spacing: -1px; color: var(--acc); }
+.page-title { padding: 18px var(--pad) 16px; font: normal 35px/1.08 var(--serif); letter-spacing: -.6px; color: var(--acc); }
 .sub-title { padding: 24px var(--pad) 6px; font-size: 19px; font-weight: 700; }
 
 .empty { padding: 38px var(--pad); text-align: center; }
@@ -411,7 +421,7 @@ a.btn { text-decoration: none; }
 .done { padding: 48px var(--pad) 24px; text-align: center; }
 .done-ic { width: 72px; height: 72px; margin: 0 auto 18px; border-radius: 50%; display: grid; place-items: center; background: var(--acc); color: var(--acc-ink); }
 .done-ic .ic { width: 36px; height: 36px; }
-.done h2 { font: normal 30px/1.15 var(--serif); color: var(--acc); letter-spacing: -.5px; }
+.done h2 { font: normal 33px/1.12 var(--serif); color: var(--acc); letter-spacing: -.4px; }
 .done p { margin-top: 10px; }
 .done .secondary { margin-top: 24px; }
 .paycard { margin: 24px auto 0; max-width: 360px; padding: 16px; border-radius: 14px; background: var(--panel); border: 1px solid var(--line); }
@@ -526,11 +536,29 @@ body.sheet-open .toast { bottom: auto; top: calc(18px + env(safe-area-inset-top,
 .notice span { flex: 1; }
 .btn.sm { min-height: 34px; padding: 0 10px; font-size: 13px; flex: none; }
 .btn.sm .ic { width: 16px; height: 16px; }
-.chip .cnt:empty { display: none; }
 .chips.sub { position: static; padding-top: 0; }
-/* Admin tabs and filters wrap instead of scrolling sideways: a mouse cannot drag a row on desktop. */
-.chips.adm-tabs, .chips.sub { flex-wrap: wrap; overflow: visible; row-gap: 8px; }
-.chips.adm-tabs .chip, .chips.sub .chip { height: 36px; padding: 0 13px; }
+/* Choices inside a form wrap; the filters above a list stay in one line, which a mouse can drag (see app.js). */
+.chips.sub { flex-wrap: wrap; overflow: visible; row-gap: 8px; }
+.chips.sub.line { flex-wrap: nowrap; overflow-x: auto; }
+.chips.sub .chip { height: 36px; padding: 0 13px; }
+/* sections in one row, like the tabs of the shop */
+.adm-tabs { display: flex; margin: -4px 0 14px; padding: 0 calc(var(--pad) - 10px); border-bottom: 1px solid var(--line); }
+.adm-tabs button {
+  position: relative; flex: 1 1 0; min-width: 0; height: 58px; padding-bottom: 4px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
+  color: var(--hint); font-size: 11px; white-space: nowrap;
+}
+.adm-tabs button.on { color: var(--acc); font-weight: 700; }
+.adm-tabs button.on::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; background: var(--acc); }
+.adm-tabs sup {
+  position: absolute; top: 3px; left: 58%; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 20px;
+  background: var(--acc); color: var(--acc-ink); font-size: 11px; font-weight: 700; line-height: 18px; text-align: center;
+}
+.adm-tabs sup:empty { display: none; }
+@media (max-width: 374px) { .adm-tabs button { font-size: 10px; } }
+.more-list { margin: 6px -14px 0; }
+.more-list .row + .row { border-top: 1px solid var(--line); }
+.more-list .row.on .row-title { font-weight: 700; }
 .adm-search { margin-top: 0; }
 .more-wrap { padding: 16px var(--pad) 0; }
 .dot { display: inline-block; width: 11px; height: 11px; margin-right: 6px; border-radius: 50%; vertical-align: -1px; box-shadow: inset 0 0 0 1px #00000026; }
@@ -584,7 +612,7 @@ body.sheet-open .toast { bottom: auto; top: calc(18px + env(safe-area-inset-top,
 .wait-link { display: inline-block; margin-top: 8px; font-size: 13.5px; }
 .primary.dim .ic { width: 18px; height: 18px; }
 
-.rail-h { margin: 18px 0 10px; font-family: var(--serif); font-size: 18px; }
+.rail-h { margin: 18px 0 10px; font-family: var(--serif); font-size: 21px; line-height: 1.2; }
 .rail { display: flex; gap: 10px; overflow-x: auto; margin: 0 -16px; padding: 0 16px 6px; scroll-padding: 0 16px; scroll-snap-type: x mandatory; scrollbar-width: none; }
 .rail::-webkit-scrollbar { display: none; }
 .mini { flex: none; width: 124px; text-align: left; scroll-snap-align: start; display: flex; flex-direction: column; gap: 4px; }
@@ -643,7 +671,7 @@ body.sheet-open .toast { bottom: auto; top: calc(18px + env(safe-area-inset-top,
 .chip .dot { margin-right: 7px; }
 .fsheet { padding-top: 12px; }
 .fs-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
-.fs-head h2 { font: normal 24px/1.2 var(--serif); letter-spacing: -.5px; }
+.fs-head h2 { font: normal 27px/1.2 var(--serif); letter-spacing: -.3px; }
 .fwrap { display: flex; flex-wrap: wrap; gap: 8px; }
 .fwrap .chip { height: 38px; padding: 0 14px; }
 .price-in { display: flex; align-items: center; gap: 10px; }

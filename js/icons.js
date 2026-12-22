@@ -38,4 +38,6 @@ export const icon = {
   grid: s('<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>'),
   user: s('<circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20.5c1.2-3.8 4-5.6 7.5-5.6s6.3 1.8 7.5 5.6"/>'),
   arrow: s('<path d="M5 12h14M13 6l6 6-6 6"/>'),
+  tag: s('<path d="M4.5 4.5h7l8.5 8.5-7 7L4.5 11.5V4.5Z"/><circle cx="8.5" cy="8.5" r="1.2"/>'),
+  more: s('<circle cx="5.5" cy="12" r=".9"/><circle cx="12" cy="12" r=".9"/><circle cx="18.5" cy="12" r=".9"/>'),
 };

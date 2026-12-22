@@ -227,9 +227,20 @@ function render(y) {
   root.innerHTML = nav + (onTabs() ? topBar() : '') + v.html(r);
   renderTabs();
   syncChrome();
-  if (y === undefined) { const c = root.querySelector('.chips'); if (c) c.scrollLeft = chipsX; }
+  showChosen(y === undefined ? chipsX : 0);
   v.after?.(r);
   window.scrollTo(0, keepY);
+}
+
+// A row of categories or filters keeps its place, and the chosen one is always in sight.
+function showChosen(x) {
+  const row = root.querySelector('.chips');
+  if (!row) return;
+  row.scrollLeft = x;
+  const on = row.querySelector('.on');
+  if (on && (on.offsetLeft < row.scrollLeft || on.offsetLeft + on.offsetWidth > row.scrollLeft + row.clientWidth)) {
+    row.scrollLeft = on.offsetLeft - (row.clientWidth - on.offsetWidth) / 2;
+  }
 }
 
 // Telegram back button and main button follow the screen and the sheet.
@@ -499,7 +510,7 @@ V.home = {
     }
     if (!S.catalog) {
       const sk = Array.from({ length: 4 }, () => '<div><div class="skel" style="aspect-ratio:3/4"></div><div class="skel" style="height:14px;margin-top:10px;width:80%"></div><div class="skel" style="height:14px;margin-top:8px;width:50%"></div></div>').join('');
-      return `<div class="skel" style="margin:0 var(--pad);height:148px"></div><div class="skel" style="margin:18px var(--pad);height:47px"></div><div class="grid">${sk}</div>`;
+      return `<div class="skel" style="margin:0 var(--pad);height:160px"></div><div class="skel" style="margin:12px var(--pad) 18px;height:47px"></div><div class="grid">${sk}</div>`;
     }
     const all = S.catalog.products;
     const cats = S.catalog.categories.filter((c) => all.some((p) => p.category_id === c.id));
@@ -509,14 +520,6 @@ V.home = {
       <div class="search">${icon.search}<input id="q" type="search" enterkeyhint="search" placeholder="${t('searchPh')}" value="${esc(S.q)}" autocomplete="off" aria-label="${t('search')}"><button class="ibtn sm" data-act="search-clear" aria-label="${t('closeSearch')}">${icon.x}</button></div>
       <nav class="chips">${chip(null, t('all'))}${hasSale ? chip('sale', t('sale')) : ''}${cats.map((c) => chip(c.id, L(c, 'name'))).join('')}</nav>
       <div id="grid">${gridHTML()}</div>`;
-  },
-  after() {
-    // The chosen category is always in sight, also after coming back from another tab.
-    const row = root.querySelector('.chips');
-    const on = row?.querySelector('.on');
-    if (on && (on.offsetLeft < row.scrollLeft || on.offsetLeft + on.offsetWidth > row.scrollLeft + row.clientWidth)) {
-      row.scrollLeft = on.offsetLeft - (row.clientWidth - on.offsetWidth) / 2;
-    }
   },
 };
 
@@ -747,6 +750,16 @@ function openProduct(id) {
   S.sheet = { id: p.id, fresh: !S.sheet };
   track('views', p.id);
   renderSheet();
+  syncChrome();
+}
+// A small sheet with a title and ready content (the admin panel's "More").
+function openSheet(title, html) {
+  S.sheet = { kind: 'menu' };
+  sheetEl.innerHTML = `<div class="backdrop" data-act="sheet-close"></div>
+    <div class="sheet fsheet enter" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <div class="fs-head"><h2>${esc(title)}</h2><button class="round" data-act="sheet-close" aria-label="${t('close')}">${icon.x}</button></div>${html}</div>`;
+  sheetEl.hidden = false;
+  document.body.classList.add('sheet-open');
   syncChrome();
 }
 function closeSheet(quiet) {
@@ -1463,6 +1476,21 @@ const onInput = (e) => {
 // :focus-within, which WebKit does not match while the window is not the active one.
 const dateOn = (e) => e.target.closest?.('.field.date')?.classList.toggle('on', e.type !== 'focusout');
 for (const type of ['pointerdown', 'focusin', 'focusout']) root.addEventListener(type, dateOn);
+// A mouse cannot swipe a row of buttons, so it drags the row; the click that ends a drag does not count.
+let drag = null;
+root.addEventListener('pointerdown', (e) => {
+  const row = e.pointerType === 'mouse' && e.button === 0 ? e.target.closest?.('.chips') : null;
+  drag = row && row.scrollWidth > row.clientWidth ? { row, x: e.clientX, from: row.scrollLeft, moved: false } : null;
+});
+window.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  if (!e.buttons) { drag = null; return; }
+  const dx = e.clientX - drag.x;
+  if (Math.abs(dx) > 5) drag.moved = true;
+  if (drag.moved) drag.row.scrollLeft = drag.from - dx;
+});
+window.addEventListener('pointerup', () => { if (drag) setTimeout(() => { drag = null; }); });
+root.addEventListener('click', (e) => { if (drag?.moved) { e.stopPropagation(); e.preventDefault(); } }, true);
 root.addEventListener('input', onInput);
 root.addEventListener('change', onInput);
 
@@ -1472,7 +1500,7 @@ async function loadCatalog() {
 }
 
 const admin = installAdmin({
-  S, V, A, render, go, back, reset, cur, toast, esc, errText, updateMain, spinner, emptyBlock, dateStr, itemsLine,
+  S, V, A, render, go, back, reset, cur, toast, esc, errText, updateMain, spinner, emptyBlock, dateStr, itemsLine, openSheet, closeSheet,
   reloadCatalog: async () => { await loadCatalog(); },
 });
 

@@ -59,7 +59,7 @@ const zoneSub = (z) => [
 ].filter(Boolean).join(' · ');
 
 export function installAdmin(ctx) {
-  const { S, V, A, render, go, back, cur, toast, esc, errText, spinner, emptyBlock, dateStr, itemsLine, reloadCatalog } = ctx;
+  const { S, V, A, render, go, back, cur, toast, esc, errText, spinner, emptyBlock, dateStr, itemsLine, reloadCatalog, openSheet, closeSheet } = ctx;
   S.adm = {
     tab: 'orders', filter: 'new', q: '', data: null, orders: null, more: false, newCount: 0, err: null, listErr: null,
     cur: null, orderErr: null, stockFilter: 'all', stockQ: '', stockProduct: null, period: 'today', report: null,
@@ -116,20 +116,22 @@ export function installAdmin(ctx) {
   }
 
   // ---------- main admin screen with tabs ----------
-  const OWNER_TABS = [
-    ['orders', 'tOrders'], ['stock', 'tStock'], ['products', 'tProducts'], ['cats', 'tCats'], ['marketing', 'tMarketing'],
-    ['report', 'tReport'], ['settings', 'tSettings'],
-  ];
+  // The everyday sections are always on screen, the rest open from "More".
+  const MAIN_TABS = [['orders', 'tOrders', 'receipt'], ['stock', 'tStock', 'box'], ['products', 'tProducts', 'tag'], ['report', 'tReport', 'chart']];
+  const MORE_TABS = [['cats', 'tCats', 'grid', 'moreCats'], ['marketing', 'tMarketing', 'send', 'moreMarketing'], ['settings', 'tSettings', 'settings', 'moreSettings']];
   const TAB_HTML = {};
 
   V.admin = {
     title: () => t('admin'),
     html() {
-      const tabs = isOwner() ? `<nav class="chips adm-tabs">${OWNER_TABS.map(([k, label]) => {
-        const n = k === 'orders' ? S.adm.newCount : 0;
-        return `<button class="chip${S.adm.tab === k ? ' on' : ''}" data-act="adm-tab" data-v="${k}">${t(label)}${k === 'orders' ? `<span class="cnt">${n || ''}</span>` : ''}</button>`;
-      }).join('')}</nav>` : '';
-      const head = `<h1 class="page-title">${isOwner() ? t('admin') : t('tOrders')}</h1>${api.isDemo ? `<div class="demo-bar">${t('demoAdmin')}</div>` : ''}`;
+      const tab = S.adm.tab;
+      const more = MORE_TABS.some(([k]) => k === tab);
+      const btn = (on, attrs, ic, label, extra = '') =>
+        `<button class="${on ? 'on' : ''}" ${attrs}${on ? ' aria-current="page"' : ''}>${icon[ic]}${extra}<span>${t(label)}</span></button>`;
+      const tabs = isOwner() ? `<nav class="adm-tabs">${MAIN_TABS.map(([k, label, ic]) =>
+        btn(tab === k, `data-act="adm-tab" data-v="${k}"`, ic, label, k === 'orders' ? `<sup class="cnt">${S.adm.newCount || ''}</sup>` : '')).join('')
+      }${btn(more, 'data-act="adm-more-tabs" aria-haspopup="dialog"', 'more', 'moreTabs')}</nav>` : '';
+      const head = `<h1 class="page-title">${t([...MAIN_TABS, ...MORE_TABS].find(([k]) => k === tab)[1])}</h1>${api.isDemo ? `<div class="demo-bar">${t('demoAdmin')}</div>` : ''}`;
       if (S.adm.err) return head + emptyBlock(icon.x, t('err'), S.adm.err, `<button class="btn" data-act="adm-reload">${t('retry')}</button>`);
       if (!S.adm.data) return head + spinner();
       return head + tabs + TAB_HTML[S.adm.tab]();
@@ -146,7 +148,13 @@ export function installAdmin(ctx) {
 
   A.admin = () => { go('admin'); load(); };
   A['adm-reload'] = () => { S.adm.data = null; render(); load(); };
+  A['adm-more-tabs'] = () => {
+    TG.haptic.tap();
+    openSheet(t('moreTabs'), `<div class="more-list">${MORE_TABS.map(([k, label, ic, sub]) =>
+      `<button class="row${S.adm.tab === k ? ' on' : ''}" data-act="adm-tab" data-v="${k}">${icon[ic]}<div class="row-main"><div class="row-title">${t(label)}</div><div class="row-sub">${t(sub)}</div></div>${icon.chev}</button>`).join('')}</div>`);
+  };
   A['adm-tab'] = (d) => {
+    closeSheet(true);
     S.adm.tab = d.v;
     if (d.v === 'settings') S.sedit = { ...S.adm.data.settings };
     if (d.v === 'report') loadReport();
@@ -195,7 +203,7 @@ export function installAdmin(ctx) {
 
   TAB_HTML.orders = () => {
     const filters = FILTERS.filter(([k]) => isOwner() || k !== 'unpaid');
-    const chips = `<div class="chips sub">${filters.map(([k, label]) =>
+    const chips = `<div class="chips sub line">${filters.map(([k, label]) =>
       `<button class="chip${S.adm.filter === k ? ' on' : ''}" data-act="adm-filter" data-v="${k}">${t(label)}</button>`).join('')}</div>`;
     const search = `<div class="search adm-search">${icon.search}<input type="search" data-search data-k="orders" enterkeyhint="search" value="${esc(S.adm.q)}" placeholder="${t('searchOrders')}" autocomplete="off" aria-label="${t('search')}"></div>`;
     return `${search}${chips}<div id="adm-list">${ordersList()}</div>`;
@@ -489,7 +497,7 @@ export function installAdmin(ctx) {
     const tracked = S.adm.data.products.filter((p) => p.track_stock);
     if (!tracked.length) return emptyBlock(icon.box, t('tStock'), t('stockOff'));
     const only = S.adm.stockProduct && S.adm.data.products.find((p) => p.id === S.adm.stockProduct);
-    const chips = `<div class="chips sub">${only ? `<button class="chip on" data-act="stock-all">${esc(L(only, 'name'))} ✕</button>` : ''}${[['all', 'fAll'], ['out', 'fOut'], ['low', 'fLow']].map(([k, label]) =>
+    const chips = `<div class="chips sub line">${only ? `<button class="chip on" data-act="stock-all">${esc(L(only, 'name'))} ✕</button>` : ''}${[['all', 'fAll'], ['out', 'fOut'], ['low', 'fLow']].map(([k, label]) =>
       `<button class="chip${S.adm.stockFilter === k ? ' on' : ''}" data-act="stock-filter" data-v="${k}">${t(label)}</button>`).join('')}</div>`;
     const search = `<div class="search adm-search">${icon.search}<input type="search" data-search data-k="stock" value="${esc(S.adm.stockQ)}" placeholder="${t('searchStock')}" autocomplete="off" aria-label="${t('search')}"></div>`;
     return `${search}${chips}<div id="adm-list">${stockList()}</div>`;
@@ -1108,7 +1116,7 @@ export function installAdmin(ctx) {
   }
   TAB_HTML.report = () => reportBody() + viewsHTML() + digestHTML();
   function reportBody() {
-    const chips = `<div class="chips sub">${PERIODS.map(([k, label]) =>
+    const chips = `<div class="chips sub line">${PERIODS.map(([k, label]) =>
       `<button class="chip${S.adm.period === k ? ' on' : ''}" data-act="report-period" data-v="${k}">${t(label)}</button>`).join('')}</div>`;
     const r = S.adm.report;
     if (!r) return chips + spinner();
