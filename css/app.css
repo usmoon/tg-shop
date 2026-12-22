@@ -652,6 +652,9 @@ label:focus-within:has(> .file-in:focus-visible) { outline: 2px solid var(--acc)
 .pay-to small { display: block; color: var(--hint); font-size: 12.5px; }
 .pay-to b { display: block; font-size: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .pay-to .link-btn { flex: none; max-width: 42%; font-size: 13.5px; text-align: right; }
+.pay-till { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; font-size: 13.5px; line-height: 1.35; text-align: left; }
+.pay-till .ic { width: 17px; height: 17px; flex: none; margin-top: 1px; }
+.pay-till.off { color: var(--hint); }
 .rcpt { position: relative; margin-top: 12px; }
 .rcpt-add { position: relative; width: 100%; cursor: pointer; }
 .rcpt-add.busy { opacity: .6; }

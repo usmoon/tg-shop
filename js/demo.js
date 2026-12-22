@@ -2,6 +2,7 @@
 import {
   cleanProduct, cleanCategory, cleanSettings, buildOrder, STATUSES, cleanCourier, variantKeys, variantQty,
   cleanPromo, cleanCode, promoProblem, PROMO_RE, deliveryClock, LIMITS, endSale,
+  payWaits, payTimes,
 } from './shared.js';
 
 const CHART_TOPS = 'O‘lcham / Размер | Ko‘krak, sm / Грудь, см | Bel, sm / Талия, см | Bo‘y, sm / Рост, см\nXS | 82–86 | 66–70 | 160–168\nS | 86–90 | 70–74 | 165–172\nM | 90–96 | 74–80 | 170–178\nL | 96–102 | 80–86 | 175–183\nXL | 102–108 | 86–92 | 180–188\nXXL | 108–114 | 92–98 | 185–193';
@@ -191,7 +192,7 @@ function defaults() {
     pickup_address: 'Toshkent, Chilonzor tumani',
     card_number: '8600 0000 0000 0000', card_owner: 'DEMO',
     channel: '', contact: '', orders_chat: '', post_lang: 'uz', admin_lang: 'uz',
-    pay_click: true, pay_payme: true, seller_info: '', remind_hours: 3, digest_hour: 9, low_stock: 2,
+    pay_click: true, pay_payme: true, seller_info: '', remind_hours: 3, digest_hour: 9, low_stock: 2, pay_hours: 24,
     zones: clone(DEMO_ZONES),
   };
   return {
@@ -227,6 +228,7 @@ function load() {
     db.settings.low_stock = 2;
   }
   if (db.settings && db.settings.zones === undefined) db.settings.zones = clone(DEMO_ZONES); // saved before the zones
+  if (db.settings) db.settings.pay_hours ??= 24; // saved before the time to pay
   db.sales ??= []; // sold in the shop itself
   db.seq.sale ??= 0;
   return db;
@@ -292,6 +294,33 @@ export async function demoCatalog() {
 const fail = (code) => { throw new Error(code); };
 const orderBy = (d, id) => d.orders.find((x) => x.id === Number(id)) || fail('not_found');
 
+// The trigger shop_order_guard: the time to pay starts, stops or goes on after a change of the order.
+function payClock(d, o, waited) {
+  const waits = payWaits(o);
+  if (waits && waited) return;
+  const hours = Number(d.settings.pay_hours) || 0;
+  const x = waits && hours ? payTimes(Date.now(), hours) : null;
+  o.pay_due = x ? new Date(x.due).toISOString() : null;
+  o.pay_remind_at = x ? new Date(x.remind).toISOString() : null;
+  o.pay_reminded_at = null;
+}
+// What the timer does on the server (shop_take_pay_reminder, shop_cancel_unpaid); the demo has no messages.
+function chasePayments(d) {
+  if (!Number(d.settings.pay_hours)) return;
+  const now = Date.now();
+  for (const o of d.orders) {
+    if (!o.pay_due) continue;
+    const due = Date.parse(o.pay_due);
+    if (o.pay_reminded_at && due <= now) {
+      setStatus(d, { id: o.id, status: 'canceled' });
+      o.canceled_by = 'unpaid';
+    } else if (!o.pay_reminded_at && Date.parse(o.pay_remind_at) <= now) {
+      o.pay_reminded_at = new Date(now).toISOString();
+      o.pay_due = new Date(Math.max(due, now + due - Date.parse(o.pay_remind_at))).toISOString();
+    }
+  }
+}
+
 function placeOrder(d, o, me) {
   const dup = o.nonce && d.orders.find((x) => x.tg_user_id === me.id && x.nonce === o.nonce);
   if (dup) return { order: dup, stock: [], duplicate: true };
@@ -318,8 +347,9 @@ function placeOrder(d, o, me) {
   const order = {
     id: ++d.seq.order, created_at: new Date().toISOString(), tg_user_id: me.id, tg_username: 'demo', ...o,
     paid: false, paid_at: null, courier: null, admin_notice: 'sent', status_notice: 'sent', payment_notice: null, stock_returned: false,
-    rating: null, rating_comment: '', rated_at: null,
+    rating: null, rating_comment: '', rated_at: null, pay_hold: false,
   };
+  payClock(d, order, false);
   d.orders.unshift(order);
   return { order, stock: moves.map((m) => ({ id: m.p.id, key: m.key, before: m.before, after: m.after })), duplicate: false };
 }
@@ -331,9 +361,11 @@ function setStatus(d, b) {
   if (o.status === 'canceled') return b.status === 'canceled' ? { order: o, changed: false } : fail('closed');
   const courier = b.status === 'shipping' && b.courier ? cleanCourier(b.courier) || fail('courier') : null;
   if (o.status === b.status && (b.status !== 'shipping' || !courier)) return { order: o, changed: false };
+  const waited = payWaits(o);
   o.courier = b.status === 'shipping' ? courier || (o.status === 'shipping' ? o.courier : null) : null;
   o.status = b.status;
   o.status_notice = 'sent';
+  payClock(d, o, waited);
   if (o.status === 'canceled' && !o.stock_returned) {
     for (const it of o.items) {
       const p = d.products.find((x) => x.id === it.id);
@@ -428,6 +460,7 @@ function report(d, period) {
 export async function demoCall(action, b) {
   const d = load();
   endSales(d);
+  chasePayments(d);
   await wait(300);
   const me = { id: 1, first_name: 'Demo' };
   switch (action) {
@@ -438,7 +471,7 @@ export async function demoCall(action, b) {
       const promo = code ? (d.promos || []).find((x) => x.code === code) || null : null;
       const r = placeOrder(d, buildOrder(d.products, d.settings, b, deliveryClock(), promo), me);
       persist();
-      return { id: r.order.id, total: r.order.total };
+      return { id: r.order.id, total: r.order.total, pay_due: r.order.pay_due };
     }
     case 'cart':
       return { ok: true };
@@ -458,6 +491,7 @@ export async function demoCall(action, b) {
       if (o.paid) fail('receipt_paid');
       if ((o.receipt_n || 0) >= LIMITS.receipts) fail('receipt_limit');
       Object.assign(o, { receipt: `data:image/jpeg;base64,${b.data}`, receipt_at: new Date().toISOString(), receipt_n: (o.receipt_n || 0) + 1 });
+      payClock(d, o, true);
       persist();
       return { id: o.id, receipt_at: o.receipt_at };
     }
@@ -570,7 +604,19 @@ export async function demoCall(action, b) {
       const o = orderBy(d, b.id);
       const paid = b.paid === true;
       if (o.paid === paid || (paid && o.status === 'canceled')) fail('stale');
+      const waited = payWaits(o);
       Object.assign(o, { paid, paid_at: paid ? new Date().toISOString() : null, payment_notice: paid ? 'sent' : null });
+      payClock(d, o, waited);
+      persist();
+      return { order: clone(o) };
+    }
+    case 'admin.pay_hold': {
+      const o = orderBy(d, b.id);
+      const on = b.on === true;
+      if (!!o.pay_hold === on || o.paid || !['new', 'accepted'].includes(o.status)) fail('stale');
+      const waited = payWaits(o);
+      o.pay_hold = on;
+      payClock(d, o, waited);
       persist();
       return { order: clone(o) };
     }
@@ -653,6 +699,7 @@ export async function demoCall(action, b) {
       return { ok: true };
     case 'admin.save_settings':
       d.settings = cleanSettings(b.settings || {});
+      if (!d.settings.pay_hours) d.orders.forEach((o) => Object.assign(o, { pay_due: null, pay_remind_at: null, pay_reminded_at: null }));
       persist();
       return { settings: clone(d.settings) };
     case 'admin.upload':

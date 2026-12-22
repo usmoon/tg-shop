@@ -268,15 +268,64 @@ on conflict (id) do nothing;
 -- A sale with an end: the last day (Tashkent) of the lower price. old_price is the regular price.
 alter table public.products add column if not exists sale_until date;
 
--- A cancelled order stays cancelled (its stock has already gone back).
-create or replace function public.shop_order_guard() returns trigger language plpgsql as $$
+-- ---------------------------------------------------------------- v8: the time to pay
+-- pay_due is set only while the shop waits for the money (see shop_pay_waits); the trigger below keeps it so.
+-- Orders made before v8 have no pay_due, so they are never cancelled by themselves.
+alter table public.orders add column if not exists pay_due timestamptz;          -- not paid by then → cancelled
+alter table public.orders add column if not exists pay_remind_at timestamptz;    -- when the bot reminds the buyer
+alter table public.orders add column if not exists pay_reminded_at timestamptz;  -- when it did
+alter table public.orders add column if not exists pay_hold boolean not null default false;  -- the shop said "do not cancel"
+create index if not exists orders_pay_due_idx on public.orders (pay_due) where pay_due is not null;
+update public.shop_settings set data = data || '{"pay_hours": 24}'::jsonb where id = 1 and not data ? 'pay_hours';
+
+-- Is the shop waiting for the buyer's money? A card transfer can be made at once; Click and Payme are agreed
+-- with the manager, so the time starts when the shop accepts the order. Cash, a paid order, an order with a
+-- receipt to check, one already with the courier and one the shop asked to keep are left alone.
+create or replace function public.shop_pay_waits(o public.orders) returns boolean language sql immutable as $$
+  select not o.paid and not o.pay_hold and o.receipt is null
+     and ((o.payment = 'card' and o.status in ('new', 'accepted'))
+       or (o.payment in ('click', 'payme') and o.status = 'accepted'));
+$$;
+
+-- When to remind and when to cancel (same as payTimes in js/shared.js). The reminder comes a third of the term
+-- before the end, 3 hours at most, and only from 9:00 to 21:00 in Tashkent: a term that ends at night gets longer.
+create or replace function public.shop_pay_times(p_from timestamptz, p_hours int, out remind_at timestamptz, out due timestamptz)
+language plpgsql stable as $$
+declare
+  lead interval := least(180, p_hours * 20) * interval '1 minute';
+  loc timestamp := (p_from + p_hours * interval '1 hour' - lead) at time zone 'Asia/Tashkent';
 begin
-  if old.status = 'canceled' and new.status <> 'canceled' then raise exception 'closed'; end if;
-  new.updated_at := now();
+  if loc::time >= time '21:00' then loc := loc::date + 1 + time '09:00';
+  elsif loc::time < time '09:00' then loc := loc::date + time '09:00';
+  end if;
+  remind_at := loc at time zone 'Asia/Tashkent';
+  due := remind_at + lead;
+end $$;
+
+-- A cancelled order stays cancelled (its stock has already gone back). The time to pay starts when the shop
+-- begins to wait for the money, stops when it no longer does, and starts anew if it has to wait again.
+create or replace function public.shop_order_guard() returns trigger language plpgsql as $$
+declare hours int; waited boolean := false;
+begin
+  if tg_op = 'UPDATE' then
+    if old.status = 'canceled' and new.status <> 'canceled' then raise exception 'closed'; end if;
+    new.updated_at := now();
+    waited := public.shop_pay_waits(old);
+  end if;
+  if not public.shop_pay_waits(new) then
+    new.pay_due := null; new.pay_remind_at := null; new.pay_reminded_at := null;
+  elsif not waited then
+    new.pay_due := null; new.pay_remind_at := null; new.pay_reminded_at := null;
+    select case when data->>'pay_hours' ~ '^[0-9]{1,3}$' then (data->>'pay_hours')::int end into hours
+      from public.shop_settings where id = 1;
+    if hours > 0 then
+      select x.remind_at, x.due into new.pay_remind_at, new.pay_due from public.shop_pay_times(now(), hours) x;
+    end if;
+  end if;
   return new;
 end $$;
 drop trigger if exists shop_order_guard on public.orders;
-create trigger shop_order_guard before update on public.orders for each row execute function public.shop_order_guard();
+create trigger shop_order_guard before insert or update on public.orders for each row execute function public.shop_order_guard();
 
 -- Place an order in one transaction: same nonce → the same order; prices and visibility are checked
 -- again; every tracked line takes its stock or the whole order is refused.
@@ -632,7 +681,7 @@ alter table public.orders add column if not exists zone jsonb;  -- {id, name_uz,
 
 -- ============================================================================================
 -- v6 (safe to run again): the buyer cancels an order nobody has confirmed yet; product views.
-alter table public.orders add column if not exists canceled_by text;  -- 'buyer' when the buyer cancelled it
+alter table public.orders add column if not exists canceled_by text;  -- 'buyer': the buyer cancelled it, 'unpaid': not paid in time (v8)
 
 -- Only the buyer's own order, only while it is new and unpaid. The stock and the promo code go back
 -- in the same transaction (shop_set_status), so a tap made while the shop accepts the order cannot slip through.
@@ -812,3 +861,49 @@ grant execute on function public.shop_store_sale(jsonb) to service_role;
 grant execute on function public.shop_store_undo(bigint) to service_role;
 grant execute on function public.shop_set_receipt(bigint, bigint, text) to service_role;
 grant execute on function public.shop_end_sales() to service_role;
+
+-- ============================================================================================
+-- v8 (safe to run again): a reminder to pay and cancelling orders that are not paid in time.
+-- The columns, the rules and the trigger are above, before shop_place_order. Both functions take one order
+-- per call, so a message is lost for one order at most if the function stops halfway.
+
+-- The next order to remind about, or null. If the timer was late, the buyer still gets the whole time that was
+-- promised between the reminder and the end.
+create or replace function public.shop_take_pay_reminder(p_now timestamptz default now()) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare o public.orders;
+begin
+  if extract(hour from p_now at time zone 'Asia/Tashkent') not between 9 and 21 then return null; end if;
+  update public.orders
+     set pay_reminded_at = p_now, pay_due = greatest(pay_due, p_now + (pay_due - pay_remind_at))
+   where id = (select id from public.orders
+                where pay_due is not null and pay_remind_at <= p_now and pay_reminded_at is null
+                order by pay_remind_at, id limit 1 for update skip locked)
+  returning * into o;
+  if not found then return null; end if;
+  return to_jsonb(o);
+end $$;
+
+-- Cancels the next order whose time is over, or returns null. Only after a reminder. The row is locked and
+-- checked again, so a receipt or a payment that comes at the same moment wins.
+create or replace function public.shop_cancel_unpaid(p_now timestamptz default now()) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare o public.orders;
+begin
+  select * into o from public.orders
+   where pay_due <= p_now and pay_reminded_at is not null
+   order by pay_due, id limit 1 for update skip locked;
+  if not found then return null; end if;
+  perform public.shop_set_status(o.id, null, 'canceled');
+  update public.orders set canceled_by = 'unpaid' where id = o.id returning * into o;
+  return to_jsonb(o);
+end $$;
+
+revoke all on function public.shop_pay_waits(public.orders) from public, anon, authenticated;
+revoke all on function public.shop_pay_times(timestamptz, int) from public, anon, authenticated;
+revoke all on function public.shop_take_pay_reminder(timestamptz) from public, anon, authenticated;
+revoke all on function public.shop_cancel_unpaid(timestamptz) from public, anon, authenticated;
+grant execute on function public.shop_pay_waits(public.orders) to service_role;
+grant execute on function public.shop_pay_times(timestamptz, int) to service_role;
+grant execute on function public.shop_take_pay_reminder(timestamptz) to service_role;
+grant execute on function public.shop_cancel_unpaid(timestamptz) to service_role;

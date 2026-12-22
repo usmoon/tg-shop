@@ -8,7 +8,7 @@
 //      added by an owner in the mini app (table staff) and may only work with orders.
 //   3. GET ?action=setup — registers the webhook, the menu button and the bot commands.
 //   4. POST {action: 'cron', key} every few minutes from the database scheduler (supabase/cron.sql):
-//      the owners' morning summary, cart reminders and the news broadcast, a batch at a time.
+//      the owners' morning summary, orders that are not paid in time, cart reminders and the news broadcast.
 //
 // Secrets (Edge Functions → Secrets):
 //   TELEGRAM_BOT_TOKEN  token from @BotFather
@@ -16,9 +16,9 @@
 //   WEBAPP_URL          https address of the mini app (GitHub Pages)
 //   APP_LINK            optional, e.g. https://t.me/MyShopBot/shop — default https://t.me/<bot> (Main Mini App)
 // "Verify JWT" must be OFF for this function (Telegram does not send a JWT).
-// The database needs supabase/schema.sql (v7): stock, order functions, staff, promo codes, buyers, news,
+// The database needs supabase/schema.sql (v8): stock, order functions, staff, promo codes, buyers, news,
 // favourites for lower prices, the morning summary, delivery zones, cancelling by the buyer, product views,
-// sales in the shop itself, payment receipts, sales with an end.
+// sales in the shop itself, payment receipts, sales with an end, the time to pay.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
@@ -104,6 +104,16 @@ const TX = {
     buyerCanceled: (id: number) => `❌ Siz №${id} buyurtmani bekor qildingiz. Fikringiz o‘zgarsa, do‘konda yangisini rasmiylashtiring.`,
     teamCanceled: (id: number) => `❌ <b>Xaridor №${id} buyurtmani bekor qildi</b>`,
     byBuyer: 'xaridor tomonidan',
+    unpaidInTime: 'vaqtida to‘lanmagan',
+    payTill: (d: string) => `⏳ To‘lovni ${d} gacha kutamiz, keyin bot o‘zi bekor qiladi`,
+    payAsk: (d: string) =>
+      `\n\n⏳ Iltimos, <b>${d}</b> gacha to‘lang va chekni biriktiring — pastdagi tugma. Aks holda buyurtma o‘zi bekor bo‘ladi va mahsulotlar sotuvga qaytadi.`,
+    payHow: '\n\nMenejer qanday to‘lashni hali yozmagan bo‘lsa, shu yerga yozing.',
+    payRemind: (id: number, total: string) => `⏳ <b>№${id} buyurtma hali to‘lanmagan</b>\nJami: <b>${total}</b>`,
+    buyerUnpaid: (id: number) =>
+      `❌ №${id} buyurtma bekor qilindi: to‘lov vaqtida kelmadi. Mahsulotlar yana sotuvda.\n\nKerak bo‘lsa, buyurtmani qaytadan bering. To‘lab bo‘lgan bo‘lsangiz, chekni shu yerga yuboring — hal qilamiz.`,
+    teamUnpaid: (id: number) => `❌ <b>№${id} buyurtma bekor qilindi: vaqtida to‘lanmagan</b>`,
+    teamHeld: (ids: string) => `⏸ Bu to‘lov cheki bo‘lishi mumkin, shuning uchun bot ${ids} buyurtmani o‘zi bekor qilmaydi. To‘lovni tekshiring.`,
     stockBack: '📦 Mahsulotlar omborga qaytdi',
     buyerCourier: (name: string, phone: string) => `\nKuryer · ${name}\n📞 ${phone}`,
     buyerPaid: (id: number, total: string) => `✅ Buyurtma №${id} uchun to‘lov tasdiqlandi.\nQabul qilindi — ${total}. Rahmat!`,
@@ -205,6 +215,16 @@ const TX = {
     buyerCanceled: (id: number) => `❌ Вы отменили заказ №${id}. Если передумаете, оформите новый в магазине.`,
     teamCanceled: (id: number) => `❌ <b>Покупатель отменил заказ №${id}</b>`,
     byBuyer: 'покупателем',
+    unpaidInTime: 'не оплачен в срок',
+    payTill: (d: string) => `⏳ Ждём оплату до ${d}, потом бот отменит заказ сам`,
+    payAsk: (d: string) =>
+      `\n\n⏳ Пожалуйста, оплатите до <b>${d}</b> и приложите чек — кнопка ниже. Иначе заказ отменится сам, а вещи вернутся в продажу.`,
+    payHow: '\n\nЕсли менеджер ещё не написал, как оплатить, напишите сюда.',
+    payRemind: (id: number, total: string) => `⏳ <b>Заказ №${id} ещё не оплачен</b>\nИтого: <b>${total}</b>`,
+    buyerUnpaid: (id: number) =>
+      `❌ Заказ №${id} отменён: оплата не пришла вовремя. Вещи снова в продаже.\n\nЕсли они ещё нужны, оформите заказ заново. Если вы уже оплатили, пришлите чек сюда — разберёмся.`,
+    teamUnpaid: (id: number) => `❌ <b>Заказ №${id} отменён: не оплачен в срок</b>`,
+    teamHeld: (ids: string) => `⏸ Это может быть чек, поэтому бот не будет сам отменять заказ ${ids}. Проверьте оплату.`,
     stockBack: '📦 Товары вернулись на склад',
     buyerCourier: (name: string, phone: string) => `\nКурьер · ${name}\n📞 ${phone}`,
     buyerPaid: (id: number, total: string) => `✅ Оплата заказа №${id} подтверждена.\nПолучили ${total}. Спасибо!`,
@@ -282,10 +302,12 @@ const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
   'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock', 'zones',
+  'pay_hours',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
 export const DIGEST_HOURS = [0, 8, 9, 10, 12];
 export const LOW_STOCK = [1, 2, 3, 5];
+export const PAY_HOURS = [0, 3, 6, 12, 24, 48];
 const str = (v: unknown, max: number) => String(v ?? '').trim().slice(0, max);
 const int = (v: unknown) => {
   const n = Math.round(Number(String(v ?? '').replace(/[^\d.-]/g, '')));
@@ -413,6 +435,7 @@ export function cleanSettings(s: Row) {
     else if (k === 'digest_hour') out[k] = DIGEST_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else if (k === 'low_stock') out[k] = LOW_STOCK.includes(Number(s[k])) ? Number(s[k]) : 2;
     else if (k === 'zones') out[k] = cleanZones(s[k]);
+    else if (k === 'pay_hours') out[k] = PAY_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
   return out;
@@ -742,6 +765,11 @@ export function shareCaption(p: Row, l: Lang, shopName: string) {
   return `<b>${h(pick(p, 'name', l))}</b>\n${productFacts(p, l).join('\n')}${shopName ? `\n\n🛍 ${shopLabel(shopName)}` : ''}`;
 }
 const dmy = (d: string) => (d ? d.split('-').reverse().join('.') : '');
+// "23.12, 14:37" in Tashkent (same as shortTime in js/shared.js).
+export const shortTime = (iso: string) => {
+  const d = new Date(Date.parse(iso) + 5 * 3600e3).toISOString();
+  return `${d.slice(8, 10)}.${d.slice(5, 7)}, ${d.slice(11, 16)}`;
+};
 const mapLink = (p: Row) => `https://maps.google.com/?q=${p.lat},${p.lon}`;
 
 export function orderText(o: Row, l: Lang, fresh = false) {
@@ -754,7 +782,7 @@ export function orderText(o: Row, l: Lang, fresh = false) {
   const st = T.st[o.status as keyof typeof T.st] ?? o.status;
   return [
     fresh ? T.newOrder(o.id) : T.order(o.id),
-    `<i>${T.status}: ${st}${o.canceled_by === 'buyer' ? ` (${T.byBuyer})` : ''}</i> · ${o.paid ? T.paid : T.unpaid}`,
+    `<i>${T.status}: ${st}${o.canceled_by === 'buyer' ? ` (${T.byBuyer})` : o.canceled_by === 'unpaid' ? ` (${T.unpaidInTime})` : ''}</i> · ${o.paid ? T.paid : T.unpaid}`,
     '',
     `👤 ${who}`,
     `📞 ${h(o.phone)}`,
@@ -764,6 +792,7 @@ export function orderText(o: Row, l: Lang, fresh = false) {
     o.delivery_date ? `🗓 ${dmy(o.delivery_date)} · ${h(o.delivery_slot)}` : zoneTerm(o, l) ? `🗓 ${T.term}: ${zoneTerm(o, l)}` : '',
     `💳 ${T.pay[o.payment as keyof typeof T.pay] ?? o.payment}`,
     o.receipt_at && !o.paid ? T.receiptOn : '',
+    o.pay_due ? T.payTill(shortTime(o.pay_due)) : '',
     o.comment ? `💬 ${h(o.comment)}` : '',
     o.status === 'shipping' && o.courier ? `🛵 ${T.courier}: ${h(o.courier.name)} · ${h(o.courier.phone)}` : '',
     '',
@@ -792,12 +821,13 @@ async function statusKeyboard(o: Row, l: Lang, chatId: number | string) {
   return { inline_keyboard: rows };
 }
 
-// The buyer cancelled the order: a new message to the team, as a reply to the message about this order.
+// The buyer cancelled the order, or it was not paid in time: a new message to the team, as a reply to the
+// message about this order.
 export function canceledText(o: Row, l: Lang) {
   const T = tx(l);
   const items = o.items as Row[];
   return [
-    T.teamCanceled(o.id),
+    o.canceled_by === 'unpaid' ? T.teamUnpaid(o.id) : T.teamCanceled(o.id),
     `👤 ${whoOf(o)}`,
     ...items.map((i) => `• ${h(pick(i, 'name', l))}${i.size ? ` — ${h(i.size)}` : ''} × ${i.qty}`),
     `<b>${T.total}: ${fmt(o.total)} ${T.cur}</b>`,
@@ -834,12 +864,20 @@ async function refreshTeamMessages(o: Row, s: Row) {
   }
 }
 
-function buyerStatusText(o: Row) {
+// "Pay by …": only while the time is running. Click and Payme are agreed with the manager first.
+const payAsk = (o: Row) => {
+  const T = tx(o.lang);
+  return o.pay_due ? T.payAsk(shortTime(o.pay_due)) + (o.payment === 'card' ? '' : T.payHow) : '';
+};
+const receiptKeyboard = async (o: Row) => ({ inline_keyboard: [[await appButton(tx(o.lang).addReceipt, o.tg_user_id, 'my')]] });
+export function buyerStatusText(o: Row) {
   const T = tx(o.lang);
   if (o.status === 'canceled' && o.canceled_by === 'buyer') return T.buyerCanceled(o.id);
+  if (o.status === 'canceled' && o.canceled_by === 'unpaid') return T.buyerUnpaid(o.id);
   const fn = T.buyerStatus[o.status as keyof typeof T.buyerStatus];
   let text = fn ? fn(o.id) : '';
   if (o.status === 'shipping' && o.courier) text += T.buyerCourier(h(o.courier.name), h(o.courier.phone));
+  if (o.status === 'accepted') text += payAsk(o);
   return text;
 }
 const stars = (n: number) => '★'.repeat(n) + '☆'.repeat(5 - n);
@@ -848,7 +886,10 @@ async function notifyBuyerStatus(o: Row) {
   if (o.status === 'new') return null;
   const ask = o.status === 'done' && !o.rating;
   const text = buyerStatusText(o) + (ask ? `\n\n${tx(o.lang).rateAsk}` : '');
-  const r = await send(o.tg_user_id, text, ask ? { reply_markup: rateKeyboard(o) } : {}, 3);
+  const reply_markup = ask ? rateKeyboard(o)
+    : o.status === 'accepted' && o.pay_due ? await receiptKeyboard(o)
+    : o.canceled_by === 'unpaid' ? { inline_keyboard: [[await appButton(tx(o.lang).openShop, o.tg_user_id, 'shop')]] } : null;
+  const r = await send(o.tg_user_id, text, reply_markup ? { reply_markup } : {}, 3);
   const status_notice = r.ok ? 'sent' : 'failed';
   const patch: Row = { status_notice };
   if (ask && r.ok) patch.rating_msg = { chat_id: o.tg_user_id, message_id: r.result.message_id };
@@ -993,6 +1034,43 @@ async function remindCarts() {
   return n;
 }
 
+// Orders that wait for the buyer's money (js/shared.js payTimes has the times). First the ones whose time is
+// over are cancelled, then the ones whose end is near get a reminder. The database hands out one order at a time.
+export function payRemindText(o: Row, s: Row) {
+  const l: Lang = o.lang === 'ru' ? 'ru' : 'uz';
+  const T = tx(l);
+  const items = (o.items as Row[]).slice(0, 10).map((i) => `• ${h(pick(i, 'name', l))}${i.size ? ` — ${h(i.size)}` : ''} × ${i.qty}`);
+  const card = o.payment === 'card' && s.card_number
+    ? `\n\n💳 <code>${h(s.card_number)}</code>${s.card_owner ? ` (${h(s.card_owner)})` : ''}` : '';
+  return `${T.payRemind(o.id, `${fmt(o.total)} ${T.cur}`)}\n${items.join('\n')}${card}${payAsk(o)}`;
+}
+async function chasePayments() {
+  const s = await getSettings();
+  const done = { canceled: 0, asked: 0 };
+  if (!Number(s.pay_hours)) return done;
+  while (done.canceled < 20) {
+    const o = await rpc('shop_cancel_unpaid', {});
+    if (!o) break;
+    done.canceled++;
+    await notifyTeamCanceled(o, s);
+    await afterStatus(o, s);
+  }
+  while (done.asked < 50) {
+    const o = await rpc('shop_take_pay_reminder', {});
+    if (!o) break;
+    const r = await send(o.tg_user_id, payRemindText(o, s), { reply_markup: await receiptKeyboard(o) }, 3);
+    if (!r.ok && unreachable(r)) await markBlocked(o.tg_user_id);
+    else if (!r.ok) {
+      // Telegram did not answer: the next run tries again, and nothing is cancelled without a reminder.
+      await db.from('orders').update({ pay_reminded_at: null }).eq('id', o.id);
+      break;
+    }
+    done.asked++;
+    await sleep(40);
+  }
+  return done;
+}
+
 async function sendNews(text: string, product: Row | null, chatId: number, lang: string) {
   const l: Lang = lang === 'ru' ? 'ru' : 'uz';
   const T = tx(l);
@@ -1126,11 +1204,12 @@ async function maybeDigest() {
 async function runCron() {
   await rpc('shop_end_sales', {}).catch((e) => console.error('sales', e)); // first: the messages below show prices
   const digest = await maybeDigest().catch((e) => { console.error('digest', e); return false; });
+  const pay = await chasePayments().catch((e) => { console.error('payments', e); return null; });
   const reminded = await remindCarts();
   // Product views are kept for 90 days.
   await db.from('product_views').delete().lt('day', new Date(Date.now() + 5 * 3600e3 - 90 * 86400e3).toISOString().slice(0, 10));
   await runBroadcasts(90000);
-  return { reminded, digest };
+  return { reminded, digest, pay };
 }
 
 // ---------------------------------------------------------------- Excel export (a small .xlsx, no libraries)
@@ -1262,11 +1341,11 @@ export function buyerNewText(o: Row, s: Row) {
   else if (zoneTerm(o, o.lang)) msg += T.buyerTerm(`${h(pick(o.zone, 'name', o.lang))} · ${zoneTerm(o, o.lang)}`);
   if (o.payment === 'card' && s.card_number) msg += T.buyerCard(h(s.card_number), h(s.card_owner));
   if (o.payment === 'click' || o.payment === 'payme') msg += T.buyerAgree(o.payment === 'click' ? 'Click' : 'Payme');
-  return msg;
+  return msg + payAsk(o);
 }
 async function notifyBuyerNew(o: Row, s: Row) {
   const pay = o.payment === 'card' && s.card_number && !o.paid;
-  const kb = pay ? { reply_markup: { inline_keyboard: [[await appButton(tx(o.lang).addReceipt, o.tg_user_id, 'my')]] } } : {};
+  const kb = pay ? { reply_markup: await receiptKeyboard(o) } : {};
   const r = await send(o.tg_user_id, buyerNewText(o, s), kb, 3);
   const status_notice = r.ok ? 'sent' : 'failed';
   await db.from('orders').update({ status_notice }).eq('id', o.id).eq('status', 'new');
@@ -1472,6 +1551,18 @@ async function onUpdate(u: Row) {
     const { count } = await db.from('orders').select('id', { count: 'exact', head: true })
       .eq('tg_user_id', m.from.id).eq('paid', false).neq('payment', 'cash').neq('status', 'canceled');
     hint = !!count;
+    // The money may be on its way: these orders are no longer cancelled by themselves, the team checks them.
+    const { data: held } = await db.from('orders').update({ pay_hold: true })
+      .eq('tg_user_id', m.from.id).not('pay_due', 'is', null).select('*');
+    if (held?.length) {
+      const ids = held.map((o: Row) => `№${o.id}`).join(', ');
+      for (const target of await teamTargets(s)) {
+        await send(target, A.teamHeld(ids), {
+          reply_markup: { inline_keyboard: await Promise.all(held.slice(0, 3).map(async (o: Row) => [await appButton(`${A.openOrder} №${o.id}`, target, `o_${o.id}`)])) },
+        });
+      }
+      for (const o of held) await refreshTeamMessages(o, s);
+    }
   }
   await send(chat.id, hint ? `${T.forwarded}\n\n${T.receiptHint}` : T.forwarded,
     hint ? { reply_markup: { inline_keyboard: [[await appButton(T.addReceipt, chat.id, 'my')]] } } : {});
@@ -1513,8 +1604,8 @@ async function onCallback(q: Row) {
 // ---------------------------------------------------------------- mini app API
 const ORDER_FIELDS_BUYER =
   'id, created_at, items, subtotal, delivery_price, total, status, delivery, address, payment, paid, courier, delivery_date, delivery_slot, ' +
-  'contact_method, promo_code, discount, rating, rating_comment, zone, receipt_at';
-const MANAGER_ACTIONS = ['admin.data', 'admin.orders', 'admin.order', 'admin.set_status', 'admin.retry_notice'];
+  'contact_method, promo_code, discount, rating, rating_comment, zone, receipt_at, canceled_by, pay_due, pay_hold';
+const MANAGER_ACTIONS = ['admin.data', 'admin.orders', 'admin.order', 'admin.set_status', 'admin.retry_notice', 'admin.pay_hold'];
 
 async function onAction(user: Row, age: number, b: Row) {
   const action = String(b.action ?? '');
@@ -1628,12 +1719,12 @@ async function onAction(user: Row, age: number, b: Row) {
       o: { ...o, tg_user_id: user.id, tg_username: user.username ?? null, open_limit: role ? 0 : LIMITS.openOrders },
     });
     const saved = r.order as Row;
-    if (r.duplicate) return { id: saved.id, total: saved.total };
+    if (r.duplicate) return { id: saved.id, total: saved.total, pay_due: saved.pay_due };
     await touchCustomer(user, saved.lang, { cart: [], cart_at: null, blocked: false });
     await notifyTeamNew(saved, s);
     await sendStockAlerts(r.stock ?? [], products ?? [], s);
     await notifyBuyerNew(saved, s);
-    return { id: saved.id, total: saved.total };
+    return { id: saved.id, total: saved.total, pay_due: saved.pay_due };
   }
 
   if (action === 'my_orders') {
@@ -1734,6 +1825,17 @@ async function onAction(user: Row, age: number, b: Row) {
       if (paid) o.payment_notice = await notifyBuyerPaid(o);
       return { order: o };
     }
+    // "Do not cancel this order by yourself", and back: then the buyer gets the whole time to pay again.
+    case 'admin.pay_hold': {
+      const pay_hold = b.on === true;
+      const { data: o, error } = await db.from('orders').update({ pay_hold })
+        .eq('id', Number(b.id)).eq('pay_hold', !pay_hold).eq('paid', false).in('status', ['new', 'accepted'])
+        .select('*').maybeSingle();
+      if (error) throw error;
+      if (!o) throw new Fail('stale', 409);
+      await refreshTeamMessages(o, await getSettings());
+      return { order: o };
+    }
     case 'admin.restock': {
       const r = await rpc('shop_restock', { p_id: Number(b.id), p_key: String(b.key ?? ''), p_amount: Math.floor(Number(b.amount)) });
       later(productChanged(Number(b.id)));
@@ -1809,6 +1911,11 @@ async function onAction(user: Row, age: number, b: Row) {
       const data = cleanSettings(b.settings ?? {});
       const { error } = await db.from('shop_settings').upsert({ id: 1, data });
       if (error) throw error;
+      // Switched off: orders that were waiting are not cancelled later, when it is switched on again.
+      if (!data.pay_hours) {
+        const { error: pe } = await db.from('orders').update({ pay_due: null, pay_remind_at: null, pay_reminded_at: null }).not('pay_due', 'is', null);
+        if (pe) throw pe;
+      }
       return { settings: data };
     }
     case 'admin.staff_add': {

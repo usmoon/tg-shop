@@ -8,6 +8,7 @@ import {
   deliveryCost, variantQty, sizesFor, colorsFor, available, photosFor, SLOTS, deliveryClock, slotOpen,
   paymentsFor, normalizePhone, LIMITS, vkey, parseSizeChart, promoDiscount, cleanCode,
   SORTS, emptyFilter, filterCount, facets, applyFilter, compareSizes, cleanFavs, zonesOf, zoneFor, needsSlot,
+  shortTime,
 } from './shared.js';
 import { installAdmin } from './admin.js';
 import { CONFIG } from './config.js';
@@ -1001,6 +1002,7 @@ V.checkout = {
       <div class="sec" role="radiogroup">
         ${paymentsFor(s).map((m) => opt('payment', m, f.payment === m, t(m === 'cash' ? 'cash' : m === 'card' ? 'card' : m), payNote[m])).join('')}
       </div>
+      ${Number(s.pay_hours) && f.payment !== 'cash' ? `<div class="sec-f">${t(f.payment === 'card' ? 'payInCard' : 'payInAgree', s.pay_hours)}</div>` : ''}
       <div class="sec-h">${t('comment')}</div>
       <div class="sec">
         <label class="field"><textarea rows="2" data-bind="form.comment" placeholder="${t('commentPh')}" maxlength="500" aria-label="${t('comment')}">${esc(f.comment)}</textarea></label>
@@ -1073,7 +1075,7 @@ V.terms = {
     const contact = String(s.contact || '').trim();
     const shown = contact ? (contact.startsWith('@') || /^https?:/.test(contact) ? contact : `@${contact}`) : '';
     return `<h1 class="page-title">${t('termsTitle')}</h1>
-      <div class="terms">${t('termsBody', s.shop_name || t('shop'), s.seller_info || '', shown).map((x) => `<p>${esc(x)}</p>`).join('')}</div>`;
+      <div class="terms">${t('termsBody', s.shop_name || t('shop'), s.seller_info || '', shown, Number(s.pay_hours) || 0).map((x) => `<p>${esc(x)}</p>`).join('')}</div>`;
   },
 };
 
@@ -1177,7 +1179,7 @@ V.done = {
       ? `<div class="paycard"><div class="muted sm">${t('payTo')} · ${money(o.total)}</div>
           <div class="pc-num">${esc(s.card_number)}</div>${s.card_owner ? `<div class="muted">${esc(s.card_owner)}</div>` : ''}
           <button class="link-btn" data-act="copy" data-v="${esc(s.card_number.replace(/\s/g, ''))}">${t('copy')}</button>
-          <p class="muted sm">${t('payHint')}</p>${receiptBox(o)}</div>`
+          <p class="muted sm">${t('payHint')}</p>${payTill(o)}${receiptBox(o)}</div>`
       : o.payment === 'click' || o.payment === 'payme'
         ? `<div class="paycard"><div class="muted sm">${t(`pay_${o.payment}`)}</div><p class="muted sm">${t('agreeDone')}</p></div>`
         : '';
@@ -1209,6 +1211,8 @@ function receiptBox(o) {
   if (!o.receipt_at) return `<div class="rcpt">${receiptInput(o, `${icon.camera}${t('receiptAdd')}`, 'btn ghost rcpt-add')}</div>`;
   return `<div class="rcpt on">${icon.check}<span><b>${t('receiptOn')}</b><small>${esc(dateStr(o.receipt_at))} · ${t('receiptWait')}</small></span>${receiptInput(o, t('receiptChange'), 'link-btn')}</div>`;
 }
+// "Pay by …": pay_due is set only while the shop waits for the money.
+const payTill = (o) => (o.pay_due ? `<div class="pay-till">${icon.clock}<span>${t('payTill', shortTime(o.pay_due))}</span></div>` : '');
 // Card and receipt for an order that is paid by transfer and not marked as paid yet.
 function payBox(o) {
   if (o.paid || o.status === 'canceled' || !o.payment || o.payment === 'cash') return '';
@@ -1217,7 +1221,7 @@ function payBox(o) {
     ? `<div class="pay-to"><span><small>${t('payTo')}</small><b>${esc(s.card_number)}</b>${s.card_owner ? `<small>${esc(s.card_owner)}</small>` : ''}</span>
         <button class="link-btn" data-act="copy" data-v="${esc(s.card_number.replace(/\s/g, ''))}">${t('copy')}</button></div>`
     : '';
-  return card + receiptBox(o);
+  return card + payTill(o) + receiptBox(o);
 }
 A.receipt = async (input) => {
   const id = Number(input.dataset.receipt);
@@ -1230,8 +1234,9 @@ A.receipt = async (input) => {
     const data = await api.photoData(file, 1600, 0.82);
     const { receipt_at } = await api.call('receipt', { id, data });
     const o = Array.isArray(S.myOrders) && S.myOrders.find((x) => x.id === id);
-    if (o) o.receipt_at = receipt_at;
-    if (S.lastOrder?.id === id) S.lastOrder.receipt_at = receipt_at;
+    // With a receipt the order is no longer cancelled by itself.
+    if (o) Object.assign(o, { receipt_at, pay_due: null });
+    if (S.lastOrder?.id === id) Object.assign(S.lastOrder, { receipt_at, pay_due: null });
     TG.haptic.ok();
     toast(t('receiptSent'));
   } catch (e) {
@@ -1276,7 +1281,7 @@ function orderCard(o) {
       ${rows ? `<div class="ocard-meta">${rows}</div>` : ''}
       ${courier}
       <div class="ocard-total">${o.discount ? `<small>${t('discount')} ${esc(o.promo_code || '')}: −${money(o.discount)}</small>` : ''}${money(o.total)}</div>
-      ${payBox(o)}
+      ${payBox(o)}${o.status === 'canceled' && o.canceled_by === 'unpaid' ? `<div class="pay-till off">${icon.clock}<span>${t('canceledUnpaid')}</span></div>` : ''}
       ${o.status === 'new' && !o.paid ? `<button class="link-btn ocard-cancel" data-act="order-cancel" data-id="${o.id}"${S.canceling === o.id ? ' disabled' : ''}>${t(S.canceling === o.id ? 'canceling' : 'cancelMine')}</button>` : ''}
       ${rate}
     </div>`;

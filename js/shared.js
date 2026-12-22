@@ -21,11 +21,14 @@ export const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
   'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock', 'zones',
+  'pay_hours',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
 // Morning summary for the owners: the Tashkent hour it comes at (0 = off) and what counts as "running out".
 export const DIGEST_HOURS = [0, 8, 9, 10, 12];
 export const LOW_STOCK = [1, 2, 3, 5];
+// Hours to pay for an order before it is cancelled by itself (0 = never).
+export const PAY_HOURS = [0, 3, 6, 12, 24, 48];
 
 // ---------- variants and stock ----------
 // A variant is colour × size; its key is "<hex>|<size>" (an empty part when the product has no colours or sizes).
@@ -211,6 +214,7 @@ export function cleanSettings(s) {
     else if (k === 'digest_hour') out[k] = DIGEST_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else if (k === 'low_stock') out[k] = LOW_STOCK.includes(Number(s[k])) ? Number(s[k]) : 2;
     else if (k === 'zones') out[k] = cleanZones(s[k]);
+    else if (k === 'pay_hours') out[k] = PAY_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
   return out;
@@ -261,6 +265,32 @@ export function deliveryCost(settings, method, subtotal, zoneId = null) {
 export function paymentsFor(settings) {
   return PAYMENTS.filter((m) => m === 'cash' || (m === 'card' && settings.card_number)
     || (m === 'click' && settings.pay_click !== false) || (m === 'payme' && settings.pay_payme !== false));
+}
+
+// ---------- the time to pay ----------
+// The same rules as shop_pay_waits and shop_pay_times in supabase/schema.sql.
+// Is the shop waiting for the buyer's money? Click and Payme are agreed with the manager, so their time starts
+// when the shop accepts the order.
+export function payWaits(o) {
+  if (o.paid || o.pay_hold || o.receipt) return false;
+  return o.payment === 'card' ? ['new', 'accepted'].includes(o.status)
+    : (o.payment === 'click' || o.payment === 'payme') && o.status === 'accepted';
+}
+// When to remind and when to cancel: the reminder comes a third of the term before the end, 3 hours at most,
+// and only from 9:00 to 21:00 in Tashkent, so a term that ends at night gets longer.
+export function payTimes(from, hours) {
+  const H = 3600000;
+  const lead = Math.min(3, hours / 3) * H;
+  let at = from + hours * H - lead + 5 * H; // as if Tashkent were UTC
+  const day = Math.floor(at / (24 * H)) * 24 * H;
+  if (at - day >= 21 * H) at = day + 33 * H;
+  else if (at - day < 9 * H) at = day + 9 * H;
+  return { remind: at - 5 * H, due: at - 5 * H + lead };
+}
+// "23.12, 14:37" in Tashkent, whatever the phone's own time zone is.
+export function shortTime(iso) {
+  const d = new Date(Date.parse(iso) + 5 * 3600000).toISOString();
+  return `${d.slice(8, 10)}.${d.slice(5, 7)}, ${d.slice(11, 16)}`;
 }
 
 // ---------- promo codes ----------

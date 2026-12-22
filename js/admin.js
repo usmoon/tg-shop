@@ -6,7 +6,7 @@ import * as TG from './tg.js';
 import * as api from './api.js';
 import { icon } from './icons.js';
 import {
-  cleanCourier, totalStock, variantKeys, vkey, photosFor, LIMITS, STATUSES, parseSizeChart, REMIND_HOURS, cleanCode, DIGEST_HOURS, LOW_STOCK,
+  cleanCourier, totalStock, variantKeys, vkey, photosFor, LIMITS, STATUSES, parseSizeChart, REMIND_HOURS, cleanCode, DIGEST_HOURS, LOW_STOCK, PAY_HOURS, shortTime,
   isWeak, weakReason, WEAK_VIEWERS, deliveryClock,
 } from './shared.js';
 
@@ -262,6 +262,32 @@ export function installAdmin(ctx) {
   }
   A['adm-receipt'] = () => { S.adm.receiptBig = !S.adm.receiptBig; TG.haptic.sel(); render(); };
 
+  // The time to pay: until when the bot waits, and "do not cancel by yourself" for this order.
+  function payTermRow(o) {
+    const hours = Number(S.adm.data?.settings?.pay_hours) || 0;
+    if (!hours || o.paid || o.receipt_at || o.payment === 'cash' || !['new', 'accepted'].includes(o.status)) return '';
+    const btn = (on) => `<button class="opt-row-btn" data-act="adm-hold" data-id="${o.id}" data-v="${on ? 1 : 0}">${icon.clock}${t(on ? 'holdOn' : 'holdOff')}</button>`;
+    if (o.pay_hold) return `<div class="kv"><span>${t('heldNote')}</span></div>${btn(false)}`;
+    if (o.pay_due) {
+      return `${kv(t('payTillLbl'), shortTime(o.pay_due))}
+        ${kv(t('payRemindLbl'), o.pay_reminded_at ? t('payReminded', shortTime(o.pay_reminded_at)) : shortTime(o.pay_remind_at))}${btn(true)}`;
+    }
+    return o.status === 'new' && o.payment !== 'card' ? `<div class="kv"><span>${t('payAfterAccept', hours)}</span></div>` : '';
+  }
+  A['adm-hold'] = async (d, el) => {
+    el.disabled = true;
+    try {
+      const { order } = await api.call('admin.pay_hold', { id: Number(d.id), on: d.v === '1' });
+      putOrder(order);
+      TG.haptic.ok();
+      toast(t(order.pay_hold ? 'heldDone' : 'saved'));
+      render();
+    } catch (e) {
+      el.disabled = false;
+      if (e.message === 'stale') { toast(t('staleOrder')); fetchOrder(Number(d.id)); } else fail(e);
+    }
+  };
+
   V.adm_order = {
     title: (r) => `№${r.id}`,
     html(r) {
@@ -314,6 +340,7 @@ export function installAdmin(ctx) {
           ${kv(t('payLbl'), t(`pay_${o.payment}`))}
           ${receiptRow(o)}
           ${paidRow}
+          ${payTermRow(o)}
         </div>
         ${o.comment ? `<div class="sec-h">${t('comment')}</div><div class="sec"><div class="kv"><span>${esc(o.comment)}</span></div></div>` : ''}
         <div class="sec-h">${t('items')} · ${esc(dateStr(o.created_at))}</div>
@@ -329,7 +356,7 @@ export function installAdmin(ctx) {
           <span class="stars">${'★'.repeat(o.rating)}<i>${'★'.repeat(5 - o.rating)}</i></span>${o.rating_comment ? `<p>«${esc(o.rating_comment)}»</p>` : ''}</div></div>` : ''}
         <div class="sec-h">${t('setStatus')}</div>
         ${canceled
-          ? `<div class="sec">${o.canceled_by === 'buyer' ? `<div class="kv"><span><b>${t('canceledByBuyer')}</b></span></div>` : ''}<div class="kv"><span>${t('closedHint')}</span></div></div>`
+          ? `<div class="sec">${['buyer', 'unpaid'].includes(o.canceled_by) ? `<div class="kv"><span><b>${t(o.canceled_by === 'buyer' ? 'canceledByBuyer' : 'canceledUnpaid')}</b></span></div>` : ''}<div class="kv"><span>${t('closedHint')}</span></div></div>`
           : `<div class="sec"><div class="st-btns">${STATUSES.map((s) =>
               `<button class="${s === o.status ? 'on' : ''}${s === 'canceled' ? ' cancel' : ''}" data-act="adm-status" data-id="${o.id}" data-v="${s}">${t(`st_${s}`)}</button>`).join('')}</div></div>`}`;
     },
@@ -1426,6 +1453,9 @@ export function installAdmin(ctx) {
         ${toggle(t('payPayme'), 'sedit.pay_payme', s.pay_payme !== false)}
       </div>
       <div class="sec-f">${t('agreeHint')}</div>
+      <div class="sec-h">${t('sPayHours')}</div>
+      <div class="chips sub">${PAY_HOURS.map((h) => `<button class="chip${(Number(s.pay_hours) || 0) === h ? ' on' : ''}" data-act="set-opt" data-k="pay_hours" data-v="${h}">${h ? t('hoursN', h) : t('off')}</button>`).join('')}</div>
+      <div class="sec-f">${t('payHoursHint')}</div>
       <div class="sec-h">${t('sSeller')}</div>
       <div class="sec">${area(t('sellerInfo'), 'sedit.seller_info', s.seller_info || '', t('sellerInfo'), 400)}</div>
       <div class="sec-f">${t('sellerHint')}</div>

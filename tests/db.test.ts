@@ -520,3 +520,151 @@ Deno.test('shop sales, receipts and the end of sales are closed to the public ke
   await assertRejects(() => rpc(db, 'shop_set_receipt', 1, 1, 'x'), Error, 'permission denied');
   await assertRejects(() => rpc(db, 'shop_end_sales'), Error, 'permission denied');
 });
+
+// ---------------------------------------------------------------- v8: the time to pay
+const { payTimes } = await import('../js/shared.js');
+const HOUR = 3600e3;
+const ms = (x: unknown) => new Date(x as string).getTime();
+const setHours = (db: PGlite, h: number) =>
+  db.query(`update public.shop_settings set data = data || jsonb_build_object('pay_hours', $1::int) where id = 1`, [h]);
+const orderRow = (db: PGlite, id: number) => one(db, 'select * from public.orders where id = $1', [id]);
+// Puts the reminder and the end of the time where the test needs them.
+const shift = (db: PGlite, id: number, remind: string, due: string) =>
+  db.query('update public.orders set pay_remind_at = $2, pay_due = $3 where id = $1', [id, remind, due]);
+const NOON = '2026-12-24T12:00:00+05:00';
+const at = (hhmm: string, day = 24) => `2026-12-${day}T${hhmm}:00+05:00`;
+
+Deno.test('the time to pay: the database and the storefront count the same, reminders only by day', async () => {
+  const db = await freshDb();
+  for (const hours of [3, 6, 12, 24, 48]) {
+    for (let h = 0; h < 24; h++) {
+      const from = Date.parse(`2026-12-22T${String(h).padStart(2, '0')}:37:00+05:00`);
+      const r = await one(db, 'select * from public.shop_pay_times($1, $2)', [new Date(from).toISOString(), hours]);
+      const js = payTimes(from, hours);
+      assertEquals([ms(r.remind_at), ms(r.due)], [js.remind, js.due], `${hours} h from ${h}:37`);
+      const local = new Date(js.remind + 5 * HOUR).getUTCHours();
+      assert(local >= 9 && local < 21, 'by day');
+      assert(js.due >= from + hours * HOUR, 'never shorter than promised');
+      assert(js.due <= from + (hours + 12.01) * HOUR, 'longer by one night at most');
+    }
+  }
+  const day = payTimes(Date.parse(at('14:00')), 24);
+  assertEquals([day.remind, day.due], [Date.parse(at('11:00', 25)), Date.parse(at('14:00', 25))]);
+  const night = payTimes(Date.parse(at('20:00')), 3); // would end at 23:00 → the next morning
+  assertEquals([night.remind, night.due], [Date.parse(at('09:00', 25)), Date.parse(at('10:00', 25))]);
+});
+
+Deno.test('the time to pay runs only while the shop waits for the money', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 90, '#111111|L': 1 } });
+  const place = async (payment: string) => (await rpc(db, 'shop_place_order', order(1, [line(p, '#111111|M')], { payment, open_limit: 0 }))).order;
+  const status = (id: number, to: string) => rpc(db, 'shop_set_status', id, null, to, null);
+
+  const card = await place('card');
+  assert(card.pay_due && card.pay_remind_at && !card.pay_reminded_at, 'a transfer: from the order itself');
+  assertEquals((await place('cash')).pay_due, null);
+  const click = await place('click');
+  assertEquals(click.pay_due, null, 'agreed with the manager first');
+  assert((await status(click.id, 'accepted')).order.pay_due, 'starts when the shop accepts the order');
+  const cash = await place('cash');
+  assertEquals((await status(cash.id, 'accepted')).order.pay_due, null);
+
+  // Accepting a transfer order goes on with the same time.
+  await shift(db, card.id, at('11:00'), at('14:00'));
+  assertEquals(ms((await status(card.id, 'accepted')).order.pay_due), Date.parse(at('14:00')));
+  // With the courier it stops; back in "accepted" the whole time starts again.
+  assertEquals((await status(card.id, 'shipping')).order.pay_due, null);
+  const again = (await status(card.id, 'accepted')).order;
+  assert(again.pay_due && ms(again.pay_due) !== Date.parse(at('14:00')));
+
+  // Paid, then the mark is taken off: not cancelled at once, the time starts again.
+  await shift(db, card.id, '2020-01-01T10:00:00Z', '2020-01-01T13:00:00Z');
+  await db.query('update public.orders set paid = true where id = $1', [card.id]);
+  assertEquals((await orderRow(db, card.id)).pay_due, null);
+  await db.query('update public.orders set paid = false where id = $1', [card.id]);
+  assert(ms((await orderRow(db, card.id)).pay_due) > Date.now());
+
+  // The shop's "do not cancel", and back.
+  await db.query('update public.orders set pay_hold = true where id = $1', [card.id]);
+  assertEquals((await orderRow(db, card.id)).pay_due, null);
+  await db.query('update public.orders set pay_hold = false where id = $1', [card.id]);
+  assert(ms((await orderRow(db, card.id)).pay_due) > Date.now());
+
+  // A receipt stops it for good.
+  await rpc(db, 'shop_set_receipt', card.id, 1, 'x/1.jpg');
+  assertEquals((await orderRow(db, card.id)).pay_due, null);
+
+  // Switched off or broken settings: no time, and orders still go through.
+  await setHours(db, 0);
+  assertEquals((await place('card')).pay_due, null);
+  await db.query(`update public.shop_settings set data = data || '{"pay_hours": "abc"}' where id = 1`);
+  const none = await place('card');
+  assertEquals(none.pay_due, null);
+  // Switching it on does not touch orders that are already there.
+  await setHours(db, 24);
+  await status(none.id, 'accepted');
+  assertEquals((await orderRow(db, none.id)).pay_due, null);
+});
+
+Deno.test('a reminder comes first, then the order is cancelled once: stock and promo code go back', async () => {
+  const db = await freshDb();
+  const p = await product(db, {});
+  await db.query(`insert into public.promos (code, kind, value) values ('TEN', 'percent', 10)`);
+  const { order: o } = await rpc(db, 'shop_place_order', order(5, [line(p, '#111111|M', 2)],
+    { payment: 'card', promo_code: 'TEN', discount: 10000, total: 90000 }));
+  const remind = (now: string) => rpc(db, 'shop_take_pay_reminder', now);
+  const cancel = (now: string) => rpc(db, 'shop_cancel_unpaid', now);
+
+  await shift(db, o.id, at('11:00'), at('14:00'));
+  assertEquals(await remind(at('10:59')), null, 'too early');
+  assertEquals(await cancel(at('15:00')), null, 'never without a reminder');
+  const r = await remind(at('11:04'));
+  assertEquals([r.id, ms(r.pay_reminded_at), ms(r.pay_due)], [o.id, Date.parse(at('11:04')), Date.parse(at('14:04'))], 'the promised 3 hours');
+  assertEquals(await remind(at('11:09')), null, 'one reminder');
+  assertEquals(await cancel(at('14:03')), null);
+  const c = await cancel(at('14:05'));
+  assertEquals([c.id, c.status, c.canceled_by, c.stock_returned, c.pay_due], [o.id, 'canceled', 'unpaid', true, null]);
+  assertEquals(await stockOf(db, p.id), { '#111111|M': 2, '#111111|L': 1 });
+  assertEquals((await one(db, `select used from public.promos where code = 'TEN'`)).used, 0);
+  assertEquals(await cancel(at('14:10')), null);
+  assertEquals(await stockOf(db, p.id), { '#111111|M': 2, '#111111|L': 1 });
+  await assertRejects(() => rpc(db, 'shop_set_status', o.id, null, 'accepted', null), Error, 'closed');
+});
+
+Deno.test('a late timer still gives the promised time; no reminders at night; receipts and payments win', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 90, '#111111|L': 1 } });
+  const place = async () => (await rpc(db, 'shop_place_order', order(1, [line(p, '#111111|M')], { payment: 'card', open_limit: 0 }))).order;
+  const remind = (now: string) => rpc(db, 'shop_take_pay_reminder', now);
+  const cancel = (now: string) => rpc(db, 'shop_cancel_unpaid', now);
+
+  const late = await place();
+  await shift(db, late.id, at('11:00', 20), at('14:00', 20)); // the timer stood still for days
+  assertEquals(await cancel(at('03:00')), null);
+  assertEquals(await remind(at('03:00')), null, 'night');
+  assertEquals(await remind(at('08:59')), null);
+  assertEquals(ms((await remind(at('09:01'))).pay_due), Date.parse(at('12:01')));
+  assertEquals((await cancel(at('12:02'))).id, late.id);
+
+  const [paid, receipt, held, sent] = [await place(), await place(), await place(), await place()];
+  for (const o of [paid, receipt, held, sent]) await shift(db, o.id, at('09:00'), at('11:00'));
+  for (let i = 0; i < 4; i++) assert(await remind(at('09:05')));
+  assertEquals(await remind(at('09:05')), null);
+  await db.query('update public.orders set paid = true where id = $1', [paid.id]);
+  await rpc(db, 'shop_set_receipt', receipt.id, 1, 'x/2.jpg');
+  await db.query('update public.orders set pay_hold = true where id = $1', [held.id]);
+  await rpc(db, 'shop_set_status', sent.id, null, 'shipping', { name: 'Ali', phone: '+998901112233' });
+  assertEquals(await cancel(NOON), null);
+  assertEquals((await one(db, `select count(*)::int as n from public.orders where status = 'canceled'`)).n, 1);
+});
+
+Deno.test('the pay term functions are closed to the public key', async () => {
+  const db = await freshDb();
+  for (const role of ['anon', 'authenticated']) {
+    await db.exec(`set role ${role}`);
+    for (const fn of ['shop_take_pay_reminder()', 'shop_cancel_unpaid()']) {
+      await assertRejects(() => db.query(`select public.${fn}`), Error, 'permission denied');
+    }
+    await db.exec('reset role');
+  }
+});

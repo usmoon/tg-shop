@@ -550,3 +550,37 @@ Deno.test('shop sales in the summary and in the Excel file', async () => {
   assert(sheet.includes('Продано в магазине') && sheet.includes('Сумка (Чёрный) × 2'));
   assert(sheet.includes('<c r="P2" s="2"><v>180000</v></c>') && sheet.includes('<c r="T2" s="2"><v>180000</v></c>'), 'sums in the same columns as orders');
 });
+
+Deno.test('the time to pay: the setting, the deadline in the messages, the reminder', () => {
+  assertEquals(web.PAY_HOURS, (srv as Any).PAY_HOURS);
+  for (const [name, m] of sides) {
+    const hours = (v: unknown) => (m as Any).cleanSettings({ pay_hours: v }).pay_hours;
+    assertEquals([hours('24'), hours(6), hours(0), hours(5), hours(undefined), hours('x')], [24, 6, 0, 0, 0, 0], name);
+    assertEquals((m as Any).shortTime('2026-12-23T20:07:00.123456+00:00'), '24.12, 01:07', name);
+  }
+  const s = { card_number: '8600 1111', card_owner: 'ALI', pay_hours: 24 };
+  const o: Any = {
+    id: 12, lang: 'ru', status: 'new', payment: 'card', total: 280000, subtotal: 280000, delivery: 'pickup', customer_name: 'Ali', tg_user_id: 5,
+    items: [{ id: 1, name_uz: 'Ko‘ylak', name_ru: 'Рубашка <b>', size: 'M', qty: 1, price: 280000, tracked: true }], pay_due: '2026-12-24T09:00:00Z',
+  };
+  const till = '24.12, 14:00';
+  assert(srv.buyerNewText(o, s).includes(till));
+  assert(!srv.buyerNewText({ ...o, pay_due: null }, s).includes('отменится'));
+  assert(srv.orderText(o, 'ru').includes(`Ждём оплату до ${till}`));
+  assert(!srv.orderText({ ...o, pay_due: null }, 'ru').includes('Ждём оплату'));
+
+  const ask = srv.payRemindText(o, s);
+  for (const x of ['№12', '280 000 сум', 'Рубашка &lt;b&gt; — M × 1', '8600 1111', till]) assert(ask.includes(x), x);
+  assert(!ask.includes('менеджер'), 'a transfer needs no manager');
+  const click = srv.payRemindText({ ...o, payment: 'click', lang: 'uz' }, s);
+  assert(click.includes('Menejer') && !click.includes('8600'), 'Click is agreed with the manager');
+
+  // Accepting an order says until when to pay, but only if the time is running.
+  assert(srv.buyerStatusText({ ...o, status: 'accepted' }).includes(till));
+  assert(!srv.buyerStatusText({ ...o, status: 'accepted', pay_due: null }).includes('⏳'));
+  const gone = { ...o, status: 'canceled', canceled_by: 'unpaid', pay_due: null };
+  assert(srv.buyerStatusText(gone).includes('оплата не пришла вовремя'));
+  assert(srv.canceledText(gone, 'ru').includes('не оплачен в срок') && srv.canceledText(gone, 'ru').includes('вернулись на склад'));
+  assert(srv.orderText(gone, 'ru').includes('Отменён (не оплачен в срок)'));
+  assert(srv.canceledText({ ...gone, canceled_by: 'buyer' }, 'ru').includes('Покупатель отменил'));
+});

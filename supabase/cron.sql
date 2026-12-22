@@ -1,5 +1,6 @@
 -- The shop's timer: every 5 minutes the database calls the function, which sends
--- cart reminders and the next part of a news broadcast. Run once in the SQL editor
+-- reminders to pay, cancels orders that are not paid in time, and sends cart reminders
+-- and the next part of a news broadcast. Run once in the SQL editor
 -- after schema.sql. Replace <project-ref> with the project's reference
 -- (Settings → General), or keep the URL that is already there.
 -- The key never leaves the database: it is made by schema.sql (table shop_kv).

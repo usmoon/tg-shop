@@ -109,3 +109,44 @@ Deno.test('demo: a sale in the shop, a receipt in the order, a sale with an end'
   await assertRejects(() => save({ sale_until: '2020-01-01' }), Error, 'sale_date');
   assertEquals((await find(p.id)).price, 50000);
 });
+
+Deno.test('demo: an unpaid order is cancelled after the reminder; a receipt or the shop stops that', async () => {
+  const p = (await demoCatalog()).products.find((x: { track_stock: boolean; sizes: string[] }) => x.track_stock && x.sizes.length);
+  const key = variantKeys(p).find((k: string) => p.stock[k] >= 4)!;
+  const [color, size] = key.split('|');
+  const make = async (payment: string) => (await demoCall('order', {
+    items: [{ id: p.id, size: size || null, color: color || null, qty: 1 }], shown: p.price, lang: 'ru', nonce: crypto.randomUUID(), customer: customer({ payment }),
+  }));
+  const get = async (id: number) => (await demoCall('admin.order', { id })).order;
+  const stock = async () => (await demoCatalog()).products.find((x: { id: number }) => x.id === p.id).stock[key];
+  const free = async () => { for (const o of (await demoCall('admin.orders', { filter: 'new' })).orders) await demoCall('admin.set_status', { id: o.id, status: 'done' }); };
+  await free();
+  const real = Date.now;
+  const before = await stock();
+  try {
+    const a = await make('card');
+    const b = await make('card');
+    const c = await make('click');
+    assert(a.pay_due && b.pay_due && !c.pay_due);
+    await demoCall('receipt', { id: b.id, data: 'AAAA' });
+    assertEquals((await get(b.id)).pay_due, null);
+    assert((await demoCall('admin.set_status', { id: c.id, status: 'accepted' })).order.pay_due);
+    assertEquals((await demoCall('admin.pay_hold', { id: c.id, on: true })).order.pay_due, null);
+    await assertRejects(() => demoCall('admin.pay_hold', { id: c.id, on: true }), Error, 'stale');
+
+    Date.now = () => real() + 60 * 3600e3;
+    assertEquals((await get(a.id)).status, 'new', 'the reminder first');
+    Date.now = () => real() + 64 * 3600e3;
+    const gone = await get(a.id);
+    assertEquals([gone.status, gone.canceled_by, gone.pay_due], ['canceled', 'unpaid', null]);
+    assertEquals([(await get(b.id)).status, (await get(c.id)).status], ['new', 'accepted']);
+    assertEquals(await stock(), before - 2);
+  } finally {
+    Date.now = real;
+  }
+  // Switched off: nothing waits any more.
+  await demoCall('admin.pay_hold', { id: (await demoCall('admin.orders', { filter: 'active' })).orders[0].id, on: false });
+  const { settings } = await demoCall('admin.data');
+  await demoCall('admin.save_settings', { settings: { ...settings, pay_hours: 0 } });
+  assert((await demoCall('admin.orders', { filter: 'all' })).orders.every((o: { pay_due: string | null }) => !o.pay_due));
+});

@@ -241,10 +241,11 @@ const uz = {
   terms: 'Shartlar',
   termsTitle: 'Buyurtma shartlari',
   needConsent: 'Shartlarga roziligingizni tasdiqlang',
-  termsBody: (shop, seller, contact) => [
+  termsBody: (shop, seller, contact, payHours) => [
     `Sotuvchi: ${seller || shop}.`,
     '1. Buyurtma. Buyurtma berib, siz tanlangan mahsulotlarni ko‘rsatilgan narxda sotib olishga rozilik bildirasiz. Menejer mavjudlik, sana va vaqtni tasdiqlaydi.',
-    '2. To‘lov. Qabul qilganda naqd pul, kartaga o‘tkazma yoki menejer bilan kelishilgan holda Click/Payme orqali. Ilovaning o‘zida onlayn to‘lov amalga oshirilmaydi.',
+    '2. To‘lov. Qabul qilganda naqd pul, kartaga o‘tkazma yoki menejer bilan kelishilgan holda Click/Payme orqali. Ilovaning o‘zida onlayn to‘lov amalga oshirilmaydi.'
+      + (payHours ? ` Karta, Click yoki Payme orqali to‘lanadigan buyurtma ${payHours} soat ichida to‘lanmasa, avtomatik bekor qilinadi; bot oldindan eslatadi.` : ''),
     '3. Yetkazib berish. Sana va vaqt taxminiy. Yetkazib berish narxi buyurtma berishda ko‘rsatiladi.',
     '4. Qaytarish va almashtirish. Sifatli mahsulotni O‘zbekiston Respublikasi qonunchiligiga muvofiq, ko‘rinishi va yorliqlari saqlangan holda qaytarish yoki almashtirish mumkin. Shartlarni menejerdan aniqlang.',
     `5. Shaxsiy ma’lumotlar. Ismingiz, telefoningiz, manzilingiz, joylashuvingiz va to‘lov chekingiz (yuborgan bo‘lsangiz) hamda Telegram ID faqat buyurtmani bajarish va siz bilan bog‘lanish uchun ishlatiladi. Ularni sotuvchi, uning menejerlari va kuryer ko‘radi. Ma’lumotlaringizni o‘chirish uchun bizga yozing${contact ? `: ${contact}` : ''}.`,
@@ -460,6 +461,21 @@ const uz = {
   cancelLate: 'Buyurtma allaqachon tasdiqlangan. Bekor qilish uchun bizga yozing.',
   cancelPaid: 'Buyurtma to‘langan. Bekor qilish uchun bizga yozing.',
   canceledByBuyer: 'Xaridor bekor qilgan',
+  // v8: the time to pay
+  payInCard: (h) => `Buyurtmani ${h} soat ichida to‘lash kerak, aks holda u o‘zi bekor bo‘ladi.`,
+  payInAgree: (h) => `Do‘kon buyurtmani qabul qilgach, to‘lov uchun ${h} soat bo‘ladi. To‘lanmagan buyurtma keyin o‘zi bekor bo‘ladi.`,
+  payTill: (d) => `${d} gacha to‘lang, aks holda buyurtma o‘zi bekor bo‘ladi`,
+  canceledUnpaid: 'Vaqtida to‘lanmagan, avtomatik bekor qilingan',
+  sPayHours: 'To‘lov muddati',
+  payHoursHint: 'Shu vaqt ichida to‘lanmasa, bot buyurtmani bekor qiladi va mahsulotlarni omborga qaytaradi. Undan 1–3 soat oldin bot xaridorga eslatadi (faqat kunduzi). Kartaga o‘tkazmada vaqt buyurtma berilgandan, Click va Payme’da siz qabul qilganingizdan boshlanadi. Naqd to‘lov va cheki bor buyurtmalarga tegilmaydi. Yangi muddat yangi buyurtmalarga amal qiladi.',
+  payTillLbl: 'To‘lov kutiladi',
+  payRemindLbl: 'Xaridorga eslatma',
+  payReminded: (d) => `yuborildi · ${d}`,
+  payAfterAccept: (h) => `To‘lov muddati (${h} soat) buyurtmani qabul qilganingizda boshlanadi.`,
+  holdOn: 'Avtomatik bekor qilmaslik',
+  holdOff: 'To‘lov muddatini qayta yoqish',
+  heldNote: 'Bot bu buyurtmani o‘zi bekor qilmaydi.',
+  heldDone: 'Buyurtma avtomatik bekor qilinmaydi',
   // v7: sold in the shop, payment receipt, sale with an end
   soldInStore: 'Do‘konda sotildi',
   soldBtn: 'Sotildi',
@@ -820,10 +836,11 @@ const ru = {
   terms: 'Условия',
   termsTitle: 'Условия заказа',
   needConsent: 'Подтвердите согласие с условиями',
-  termsBody: (shop, seller, contact) => [
+  termsBody: (shop, seller, contact, payHours) => [
     `Продавец: ${seller || shop}.`,
     '1. Заказ. Оформляя заказ, вы соглашаетесь купить выбранные товары по указанной цене. Менеджер подтверждает наличие, дату и время.',
-    '2. Оплата. Наличными при получении, переводом на карту или через Click/Payme по согласованию с менеджером. В самом приложении онлайн-оплата не проводится.',
+    '2. Оплата. Наличными при получении, переводом на карту или через Click/Payme по согласованию с менеджером. В самом приложении онлайн-оплата не проводится.'
+      + (payHours ? ` Если заказ с оплатой на карту, через Click или Payme не оплачен за ${payHours} ч, он отменяется автоматически; бот напомнит заранее.` : ''),
     '3. Доставка. Дата и время предварительные. Стоимость доставки показана при оформлении.',
     '4. Возврат и обмен. Товар надлежащего качества можно вернуть или обменять по законодательству Республики Узбекистан, если сохранены вид и ярлыки. Условия уточняйте у менеджера.',
     `5. Персональные данные. Имя, телефон, адрес, местоположение и чек об оплате (если вы их отправили) и Telegram ID используются только для выполнения заказа и связи с вами. Их видят продавец, его менеджеры и курьер. Чтобы удалить свои данные, напишите нам${contact ? `: ${contact}` : ''}.`,
@@ -1039,6 +1056,21 @@ const ru = {
   cancelLate: 'Заказ уже подтверждён. Чтобы отменить его, напишите нам.',
   cancelPaid: 'Заказ уже оплачен. Чтобы отменить его, напишите нам.',
   canceledByBuyer: 'Отменил покупатель',
+  // v8: the time to pay
+  payInCard: (h) => `Заказ нужно оплатить за ${h} ч, иначе он отменится сам.`,
+  payInAgree: (h) => `Когда магазин примет заказ, на оплату будет ${h} ч. Потом неоплаченный заказ отменится сам.`,
+  payTill: (d) => `Оплатите до ${d}, иначе заказ отменится сам`,
+  canceledUnpaid: 'Не оплачен в срок, отменён автоматически',
+  sPayHours: 'Срок оплаты',
+  payHoursHint: 'Если за это время заказ не оплатили, бот отменит его и вернёт вещи на склад. За 1–3 часа до этого бот напомнит покупателю (только днём). При переводе на карту срок идёт с момента заказа, при Click и Payme с момента, когда вы приняли заказ. Наличные и заказы с чеком бот не трогает. Новый срок действует для новых заказов.',
+  payTillLbl: 'Ждём оплату до',
+  payRemindLbl: 'Напоминание покупателю',
+  payReminded: (d) => `отправлено ${d}`,
+  payAfterAccept: (h) => `Срок оплаты (${h} ч) начнётся, когда вы примете заказ.`,
+  holdOn: 'Не отменять автоматически',
+  holdOff: 'Снова включить срок оплаты',
+  heldNote: 'Бот не отменит этот заказ сам.',
+  heldDone: 'Бот не отменит этот заказ сам',
   // v7: sold in the shop, payment receipt, sale with an end
   soldInStore: 'Продано в магазине',
   soldBtn: 'Продано',
