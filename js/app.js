@@ -366,6 +366,13 @@ function gridHTML() {
   }
   return `${tools}<div class="grid">${ps.map(card).join('')}</div>`;
 }
+// A new category or filter starts from its first model, right under the chips, which stay on screen while scrolling.
+function toFirstModel() {
+  const grid = document.getElementById('grid');
+  const chips = root.querySelector('.chips');
+  if (grid && chips) window.scrollTo(0, Math.min(window.scrollY, grid.offsetTop - chips.offsetHeight));
+}
+
 function refreshGrid() {
   const g = document.getElementById('grid');
   if (g && cur().name === 'home') g.innerHTML = gridHTML();
@@ -439,8 +446,7 @@ A['f-drop'] = (d) => {
 };
 A['f-done'] = () => {
   closeSheet();
-  const g = document.getElementById('grid');
-  if (g && g.getBoundingClientRect().top < 0) g.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  toFirstModel();
 };
 // Prices are typed: the grid and the button follow without redrawing the sheet (the keyboard stays open).
 sheetEl.addEventListener('input', (e) => {
@@ -504,6 +510,14 @@ V.home = {
       <nav class="chips">${chip(null, t('all'))}${hasSale ? chip('sale', t('sale')) : ''}${cats.map((c) => chip(c.id, L(c, 'name'))).join('')}</nav>
       <div id="grid">${gridHTML()}</div>`;
   },
+  after() {
+    // The chosen category is always in sight, also after coming back from another tab.
+    const row = root.querySelector('.chips');
+    const on = row?.querySelector('.on');
+    if (on && (on.offsetLeft < row.scrollLeft || on.offsetLeft + on.offsetWidth > row.scrollLeft + row.clientWidth)) {
+      row.scrollLeft = on.offsetLeft - (row.clientWidth - on.offsetWidth) / 2;
+    }
+  },
 };
 
 A.reload = () => boot();
@@ -511,10 +525,7 @@ A.cat = (d) => {
   S.cat = d.v === '' ? null : d.v === 'sale' ? 'sale' : Number(d.v);
   TG.haptic.sel();
   render();
-  // The chips stay on screen while scrolling: a new category starts from its first model.
-  const grid = document.getElementById('grid');
-  const chips = root.querySelector('.chips');
-  if (grid && chips) window.scrollTo(0, Math.min(window.scrollY, grid.offsetTop - chips.offsetHeight));
+  toFirstModel();
 };
 A.hero = () => {
   TG.haptic.sel();
