@@ -1417,6 +1417,7 @@ const onInput = (e) => {
   if (!path) return;
   setPath(S, path, el.type === 'checkbox' ? el.checked : el.value);
   if (el.closest('.field.bad')) el.closest('.field').classList.remove('bad');
+  if (el.type === 'date') el.closest('.field.date')?.classList.toggle('none', !el.value);
   if (path.startsWith('form.') && S.bad) delete S.bad[path.slice(5)];
   if (path === 'form.consent') el.closest('.consent')?.classList.remove('bad');
   // A new date may close or open the time slots.

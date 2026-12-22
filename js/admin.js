@@ -200,6 +200,11 @@ export function installAdmin(ctx) {
     const search = `<div class="search adm-search">${icon.search}<input type="search" data-search data-k="orders" enterkeyhint="search" value="${esc(S.adm.q)}" placeholder="${t('searchOrders')}" autocomplete="off" aria-label="${t('search')}"></div>`;
     return `${search}${chips}<div id="adm-list">${ordersList()}</div>`;
   };
+  A['clear-date'] = (d, el) => {
+    const input = el.closest('.field').querySelector('input');
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
   A['adm-filter'] = (d) => {
     S.adm.filter = d.v;
     S.adm.orders = null;
@@ -682,6 +687,11 @@ export function installAdmin(ctx) {
 
   const field = (label, bind, val, extra = '') =>
     `<label class="field"><span>${esc(label)}</span><input class="in" data-bind="${bind}" value="${esc(val)}" ${extra}></label>`;
+  // An empty date field: Telegram on a Mac draws today's date in it as if it were chosen,
+  // so until a date is set the field says in words that there is none.
+  const dateField = (label, bind, val, extra = '') =>
+    `<label class="field date${val ? '' : ' none'}"><span>${esc(label)}</span><input class="in" type="date" data-bind="${bind}" value="${esc(val || '')}" ${extra}>
+      <em aria-hidden="true">${t('noEndDate')}</em><button type="button" class="link-btn" data-act="clear-date">${t('noEndDateSet')}</button></label>`;
   const area = (label, bind, val, ph = '', max = 2000) =>
     `<label class="field"><span>${esc(label)}</span><textarea rows="3" data-bind="${bind}" placeholder="${esc(ph)}" maxlength="${max}">${esc(val)}</textarea></label>`;
   const toggle = (label, bind, on) =>
@@ -744,7 +754,7 @@ export function installAdmin(ctx) {
           </select></label>
           ${field(`${t('price')}, ${t('cur')}`, 'edit.price', e.price, 'inputmode="numeric" placeholder="0"')}
           ${field(`${t('oldPrice')}, ${t('cur')}`, 'edit.old_price', e.old_price, 'inputmode="numeric" placeholder="—"')}
-          ${field(t('saleUntilLbl'), 'edit.sale_until', e.sale_until, `type="date" min="${deliveryClock().today}"`)}
+          ${dateField(t('saleUntilLbl'), 'edit.sale_until', e.sale_until, `min="${deliveryClock().today}"`)}
         </div>
         <div class="sec-f">${t('oldPriceHint')} ${t('saleUntilHint')}</div>
 
@@ -1330,7 +1340,7 @@ export function installAdmin(ctx) {
         <div class="sec-h">${t('promoLimits')}</div>
         <div class="sec">
           ${field(t('promoMaxUses'), 'pedit.max_uses', p.max_uses, `inputmode="numeric" placeholder="${esc(t('unlimited'))}" maxlength="6"`)}
-          <label class="field"><span>${t('promoUntilLbl')}</span><input class="in" type="date" data-bind="pedit.until" value="${esc(p.until)}"></label>
+          ${dateField(t('promoUntilLbl'), 'pedit.until', p.until)}
           ${toggle(t('promoOnceLbl'), 'pedit.once_per_user', p.once_per_user)}
           ${toggle(t('promoActive'), 'pedit.active', p.active)}
         </div>
