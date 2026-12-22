@@ -1429,6 +1429,10 @@ const onInput = (e) => {
   if (el.dataset.live !== undefined) updateMain();
   A.bound?.(path, el, e);
 };
+// An empty date field shows words instead of the date until it is chosen. A class and not
+// :focus-within, which WebKit does not match while the window is not the active one.
+const dateOn = (e) => e.target.closest?.('.field.date')?.classList.toggle('on', e.type !== 'focusout');
+for (const type of ['pointerdown', 'focusin', 'focusout']) root.addEventListener(type, dateOn);
 root.addEventListener('input', onInput);
 root.addEventListener('change', onInput);
 

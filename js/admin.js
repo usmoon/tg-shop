@@ -203,6 +203,7 @@ export function installAdmin(ctx) {
   A['clear-date'] = (d, el) => {
     const input = el.closest('.field').querySelector('input');
     input.value = '';
+    el.closest('.field').classList.remove('on');
     input.dispatchEvent(new Event('input', { bubbles: true }));
   };
   A['adm-filter'] = (d) => {

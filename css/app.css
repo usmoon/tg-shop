@@ -369,11 +369,8 @@ a.btn { text-decoration: none; }
 .field.date em { display: none; position: absolute; left: 14px; bottom: 13px; font-size: 16px; font-style: normal; color: var(--hint); pointer-events: none; }
 .field.date .link-btn { position: absolute; top: 3px; right: 14px; padding: 6px 0; font-size: 13px; }
 .field.date.none .link-btn { display: none; }
-/* Written without :not(:focus-within): WebKit does not repaint that one when the field gets focus. */
-.field.date.none .in { opacity: 0; }
-.field.date.none em { display: block; }
-.field.date.none:focus-within .in { opacity: 1; }
-.field.date.none:focus-within em { display: none; }
+.field.date.none:not(.on) .in { opacity: 0; }
+.field.date.none:not(.on) em { display: block; }
 
 .opt { display: flex; align-items: center; gap: 12px; width: 100%; padding: 13px 14px; text-align: left; }
 .opt .o-main { flex: 1; min-width: 0; }
