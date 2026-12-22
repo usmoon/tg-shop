@@ -3,6 +3,7 @@
 import { CONFIG } from './config.js';
 import { initData } from './tg.js';
 import { demoCatalog, demoCall } from './demo.js';
+import { endSale } from './shared.js';
 
 export const isDemo = !CONFIG.SUPABASE_URL || !CONFIG.SUPABASE_KEY;
 const base = () => CONFIG.SUPABASE_URL.replace(/\/+$/, '');
@@ -27,7 +28,7 @@ export async function loadCatalog() {
     rest('products?select=*&visible=eq.true&order=sort.asc,id.desc'),
     rest('shop_settings?select=data&id=eq.1'),
   ]);
-  return { categories, products, settings: settings[0]?.data || {} };
+  return { categories, products: products.map((p) => endSale(p)), settings: settings[0]?.data || {} };
 }
 
 // Products often bought in the same order: { product id: [ids] } (public, computed by the database).
@@ -53,4 +54,23 @@ export async function call(action, payload = {}, keepalive = false) {
   try { j = await r.json(); } catch { /* non-JSON error page */ }
   if (!r.ok || j.error) throw new Error(j.error || `http_${r.status}`);
   return j;
+}
+
+// A photo from the phone as base64 JPEG, made smaller for sending.
+export function photoData(file, max = 1280, q = 0.85) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.naturalWidth * k);
+      c.height = Math.round(img.naturalHeight * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL('image/jpeg', q).split(',')[1]);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('image')); };
+    img.src = url;
+  });
 }

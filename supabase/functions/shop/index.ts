@@ -16,8 +16,9 @@
 //   WEBAPP_URL          https address of the mini app (GitHub Pages)
 //   APP_LINK            optional, e.g. https://t.me/MyShopBot/shop — default https://t.me/<bot> (Main Mini App)
 // "Verify JWT" must be OFF for this function (Telegram does not send a JWT).
-// The database needs supabase/schema.sql (v6): stock, order functions, staff, promo codes, buyers, news,
-// favourites for lower prices, the morning summary, delivery zones, cancelling by the buyer, product views.
+// The database needs supabase/schema.sql (v7): stock, order functions, staff, promo codes, buyers, news,
+// favourites for lower prices, the morning summary, delivery zones, cancelling by the buyer, product views,
+// sales in the shop itself, payment receipts, sales with an end.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
@@ -41,6 +42,7 @@ const SB_KEY =
 
 const db = createClient(SB_URL || 'http://localhost', SB_KEY ?? 'none', { auth: { persistSession: false, autoRefreshToken: false } });
 const BUCKET = 'products';
+const RECEIPTS = 'receipts'; // private bucket: a receipt shows bank details, so it opens only by a short-lived link
 const BUYER_SESSION = 24 * 3600; // seconds a buyer's mini app session stays valid
 const ADMIN_SESSION = 3600; // admin actions need a session opened within the last hour
 
@@ -84,7 +86,13 @@ const TX = {
     days: (min: number, max: number) => `${span(min, max)} kun`,
     term: 'Muddat',
     buyerCard: (card: string, owner: string) =>
-      `\n\n💳 To‘lov uchun karta: <code>${card}</code>${owner ? ` (${owner})` : ''}\nO‘tkazmadan so‘ng chekni shu yerga yuboring.`,
+      `\n\n💳 To‘lov uchun karta: <code>${card}</code>${owner ? ` (${owner})` : ''}\nO‘tkazmadan so‘ng chekni buyurtmaga biriktiring — pastdagi tugma.`,
+    addReceipt: '🧾 Chekni biriktirish',
+    receiptHint: 'Bu to‘lov cheki bo‘lsa, uni buyurtmaga biriktiring — to‘lovni tezroq tasdiqlaymiz.',
+    receiptTeam: (id: number) => `🧾 <b>№${id} buyurtma uchun chek</b>`,
+    receiptCheck: 'Pul tushganini tekshirib, buyurtmani to‘langan deb belgilang.',
+    receiptOn: '🧾 Chek biriktirilgan',
+    openOrder: 'Buyurtmani ochish',
     buyerAgree: (svc: string) => `\n\n💳 ${svc}: menejer siz bilan bog‘lanib, to‘lovni kelishadi. Hozircha pul yechilmagan.`,
     buyerStatus: {
       accepted: (id: number) => `👍 Buyurtma №${id} qabul qilindi va tayyorlanmoqda.`,
@@ -133,7 +141,9 @@ const TX = {
     openCart: '🛒 Savatni ochish',
     unsub: '🔕 Yangiliklarni olmaslik',
     unsubbed: 'Yangiliklar endi kelmaydi. Qayta yoqish: do‘kon → Profil.',
-    exportCaption: (n: number, period: string) => `📊 Buyurtmalar: ${n} ta · ${period}`,
+    exportCaption: (n: number, store: number, period: string) => `📊 Buyurtmalar: ${n} ta${store ? ` · do‘kondagi savdolar: ${store} ta` : ''} · ${period}`,
+    inStore: 'Do‘konda sotildi', store: 'Do‘kon',
+    saleUntil: (d: string) => `⏳ Chegirma ${d} kunining oxirigacha`,
     priceDrop: (name: string) => `📉 Arzonlashdi: <b>${name}</b>`,
     priceDropHint: 'Bu mahsulot sevimlilaringizda ♡',
     digestHead: (day: string) => `☀️ <b>Kechagi hisobot · ${day}</b>`,
@@ -141,6 +151,7 @@ const TX = {
     dNoOrders: '🛍 Kecha buyurtma bo‘lmadi.',
     dRevenue: 'Tushum', dAvg: 'o‘rtacha chek',
     dItems: (n: number) => `📦 Sotildi: ${n} dona`,
+    dStore: (n: number, sum: string) => `🏬 Shundan do‘konda: ${n} ta savdo · ${sum}`,
     dTop: (name: string, n: number) => `🏆 Eng ko‘p sotilgan: ${name} — ${n} dona`,
     dCustomers: (n: number) => `👥 Yangi xaridorlar: ${n}`,
     dWaiting: (n: number) => `⏳ Javob kutayotgan yangi buyurtmalar: ${n}`,
@@ -176,7 +187,13 @@ const TX = {
     days: (min: number, max: number) => `${span(min, max)} ${ruDays(max)}`,
     term: 'Срок',
     buyerCard: (card: string, owner: string) =>
-      `\n\n💳 Карта для оплаты: <code>${card}</code>${owner ? ` (${owner})` : ''}\nПосле перевода отправьте чек сюда.`,
+      `\n\n💳 Карта для оплаты: <code>${card}</code>${owner ? ` (${owner})` : ''}\nПосле перевода приложите чек к заказу — кнопка ниже.`,
+    addReceipt: '🧾 Приложить чек',
+    receiptHint: 'Если это чек об оплате, приложите его к заказу — так мы быстрее подтвердим оплату.',
+    receiptTeam: (id: number) => `🧾 <b>Чек к заказу №${id}</b>`,
+    receiptCheck: 'Проверьте, что деньги пришли, и отметьте заказ оплаченным.',
+    receiptOn: '🧾 Чек приложен',
+    openOrder: 'Открыть заказ',
     buyerAgree: (svc: string) => `\n\n💳 ${svc}: менеджер свяжется с вами и согласует оплату. Деньги пока не списаны.`,
     buyerStatus: {
       accepted: (id: number) => `👍 Заказ №${id} принят и собирается.`,
@@ -225,7 +242,9 @@ const TX = {
     openCart: '🛒 Открыть корзину',
     unsub: '🔕 Не получать новости',
     unsubbed: 'Новости больше не придут. Включить снова: магазин → Профиль.',
-    exportCaption: (n: number, period: string) => `📊 Заказы: ${n} · ${period}`,
+    exportCaption: (n: number, store: number, period: string) => `📊 Заказы: ${n}${store ? ` · продажи в магазине: ${store}` : ''} · ${period}`,
+    inStore: 'Продано в магазине', store: 'Магазин',
+    saleUntil: (d: string) => `⏳ Скидка до ${d} включительно`,
     priceDrop: (name: string) => `📉 Подешевело: <b>${name}</b>`,
     priceDropHint: 'Этот товар у вас в избранном ♡',
     digestHead: (day: string) => `☀️ <b>Сводка за вчера · ${day}</b>`,
@@ -233,6 +252,7 @@ const TX = {
     dNoOrders: '🛍 Вчера заказов не было.',
     dRevenue: 'Выручка', dAvg: 'средний чек',
     dItems: (n: number) => `📦 Продано: ${n} шт.`,
+    dStore: (n: number, sum: string) => `🏬 Из них в магазине: продаж ${n} · ${sum}`,
     dTop: (name: string, n: number) => `🏆 Хит дня: ${name} — ${n} шт.`,
     dCustomers: (n: number) => `👥 Новых покупателей: ${n}`,
     dWaiting: (n: number) => `⏳ Новых заказов ждут ответа: ${n}`,
@@ -256,6 +276,7 @@ export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
+  receipts: 5,
 };
 const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
@@ -329,6 +350,12 @@ export function cleanCourier(c: Row) {
   return { name, phone };
 }
 
+// A real calendar day as YYYY-MM-DD, otherwise null.
+export function cleanDay(v: unknown) {
+  const d = String(v ?? '');
+  const ms = /^\d{4}-\d{2}-\d{2}$/.test(d) ? Date.parse(`${d}T00:00:00Z`) : NaN;
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === d ? d : null;
+}
 export function cleanProduct(p: Row) {
   const price = int(p.price);
   const old = int(p.old_price);
@@ -354,6 +381,7 @@ export function cleanProduct(p: Row) {
     desc_ru: str(p.desc_ru, 2000),
     price,
     old_price: old > price ? old : null,
+    sale_until: old > price ? cleanDay(p.sale_until) : null, // the last day of the lower price
     sizes, colors, photos,
     in_stock: p.in_stock !== false,
     visible: p.visible !== false,
@@ -522,6 +550,8 @@ export function buildOrder(products: Row[], settings: Row, body: Row, clock = de
   if (delivery === 'courier' && address.length < 3 && !location) throw new Fail('address');
   if (withSlot && !slotOpen(c.date, c.slot, clock)) throw new Fail('slot');
   const subtotal = lines.reduce((a, l) => a + l.price * l.qty, 0);
+  // The sum of goods the buyer saw. A sale may have ended while the mini app was open.
+  if (body.shown !== undefined && Number(body.shown) !== subtotal) throw new Fail('stale', 409);
   const code = cleanCode(c.promo);
   if (code) {
     const why = promoProblem(promo && promo.code === code ? promo : null, subtotal, clock);
@@ -676,12 +706,13 @@ async function teamTargets(s: Row): Promise<(number | string)[]> {
 }
 
 // Database functions raise short codes (unavailable, stale, closed…) — pass them to the mini app.
-const DB_CODES = ['unavailable', 'stale', 'too_many_open', 'closed', 'bad_status', 'not_found', 'bad_amount', 'promo', 'promo_used', 'promo_min', 'confirmed', 'paid_order'];
+const DB_CODES = ['unavailable', 'stale', 'too_many_open', 'closed', 'bad_status', 'not_found', 'bad_amount', 'promo', 'promo_used', 'promo_min', 'confirmed', 'paid_order',
+  'bad_price', 'receipt_paid', 'receipt_limit'];
 async function rpc(fn: string, args: Row): Promise<Row> {
   const { data, error } = await db.rpc(fn, args);
   if (error) {
     const code = DB_CODES.find((c) => error.message === c);
-    if (code) throw new Fail(code, code === 'not_found' ? 404 : ['stale', 'closed', 'confirmed', 'paid_order'].includes(code) ? 409 : 400);
+    if (code) throw new Fail(code, code === 'not_found' ? 404 : ['stale', 'closed', 'confirmed', 'paid_order', 'receipt_paid'].includes(code) ? 409 : 400);
     throw new Error(error.message);
   }
   return data as Row;
@@ -698,6 +729,7 @@ export function productFacts(p: Row, l: Lang) {
   const T = tx(l);
   return [
     `💰 <b>${fmt(p.price)} ${T.cur}</b>${p.old_price > p.price ? ` <s>${fmt(p.old_price)}</s>` : ''}`,
+    p.old_price > p.price && p.sale_until ? T.saleUntil(dmy(p.sale_until).slice(0, 5)) : '',
     p.sizes?.length ? `📏 ${h(p.sizes.join(' · '))}` : '',
     p.colors?.length ? `🎨 ${h(p.colors.map((c: Row) => pick(c, 'name', l)).filter(Boolean).join(', '))}` : '',
   ].filter(Boolean);
@@ -731,6 +763,7 @@ export function orderText(o: Row, l: Lang, fresh = false) {
     o.location ? `📍 <a href="${mapLink(o.location)}">${T.map}</a>` : '',
     o.delivery_date ? `🗓 ${dmy(o.delivery_date)} · ${h(o.delivery_slot)}` : zoneTerm(o, l) ? `🗓 ${T.term}: ${zoneTerm(o, l)}` : '',
     `💳 ${T.pay[o.payment as keyof typeof T.pay] ?? o.payment}`,
+    o.receipt_at && !o.paid ? T.receiptOn : '',
     o.comment ? `💬 ${h(o.comment)}` : '',
     o.status === 'shipping' && o.courier ? `🛵 ${T.courier}: ${h(o.courier.name)} · ${h(o.courier.phone)}` : '',
     '',
@@ -898,7 +931,7 @@ async function notifyPriceDrop(productId: number, skip: number[] = []) {
     const l: Lang = w.lang === 'ru' ? 'ru' : 'uz';
     const T = tx(l);
     const pct = Math.round((1 - p.price / Number(w.was)) * 100);
-    const text = `${T.priceDrop(h(pick(p, 'name', l)))}\n<s>${fmt(w.was)}</s> → <b>${fmt(p.price)} ${T.cur}</b>${pct >= 1 ? ` (−${pct}%)` : ''}\n\n${T.priceDropHint}`;
+    const text = `${T.priceDrop(h(pick(p, 'name', l)))}\n<s>${fmt(w.was)}</s> → <b>${fmt(p.price)} ${T.cur}</b>${pct >= 1 ? ` (−${pct}%)` : ''}${p.old_price > p.price && p.sale_until ? `\n${T.saleUntil(dmy(p.sale_until).slice(0, 5))}` : ''}\n\n${T.priceDropHint}`;
     const reply_markup = { inline_keyboard: [[await appButton(T.openProduct, w.tg_user_id, `p_${p.id}`)], [{ text: T.unsub, callback_data: 'unsub' }]] };
     const photo = photosFor(p, p.colors?.[0]?.hex)[0] || p.photos?.[0];
     const r = photo && /^https:\/\//.test(photo)
@@ -1039,11 +1072,14 @@ function stockLines(rows: Row[], l: Lang, withQty: boolean, maxProducts = 8) {
 export function digestText(d: Row, l: Lang, day: string, low: number) {
   const T = tx(l);
   const out = [T.digestHead(day)];
-  if (d.orders) {
+  const store = Number(d.store_n) || 0; // sold in the shop itself; the average is for orders only
+  if (d.orders || store) {
     const live = Number(d.orders) - Number(d.canceled);
-    out.push(T.dOrders(d.orders, d.canceled));
-    out.push(`💰 ${T.dRevenue}: ${fmt(d.revenue)} ${T.cur}${live ? ` · ${T.dAvg} ${fmt(Math.round(d.revenue / live))}` : ''}`);
+    const fromOrders = d.revenue - (Number(d.store_revenue) || 0);
+    out.push(d.orders ? T.dOrders(d.orders, d.canceled) : T.dNoOrders);
+    out.push(`💰 ${T.dRevenue}: ${fmt(d.revenue)} ${T.cur}${live ? ` · ${T.dAvg} ${fmt(Math.round(fromOrders / live))}` : ''}`);
     if (d.items) out.push(T.dItems(d.items));
+    if (store) out.push(T.dStore(store, `${fmt(d.store_revenue)} ${T.cur}`));
     if (d.top?.qty) out.push(T.dTop(h(pick(d.top, 'name', l)), d.top.qty));
   } else out.push(T.dNoOrders);
   if (d.customers) out.push(T.dCustomers(d.customers));
@@ -1088,6 +1124,7 @@ async function maybeDigest() {
 }
 
 async function runCron() {
+  await rpc('shop_end_sales', {}).catch((e) => console.error('sales', e)); // first: the messages below show prices
   const digest = await maybeDigest().catch((e) => { console.error('digest', e); return false; });
   const reminded = await remindCarts();
   // Product views are kept for 90 days.
@@ -1176,10 +1213,19 @@ const tashkentTime = (iso: string) => {
   const d = new Date(Date.parse(iso) + 5 * 3600e3).toISOString();
   return `${dmy(d.slice(0, 10))} ${d.slice(11, 16)}`;
 };
-export function ordersXlsx(os: Row[], l: Lang) {
+// Orders and the sales made in the shop itself (M1, M2…), in one list by time.
+export function ordersXlsx(os: Row[], l: Lang, sales: Row[] = []) {
   const T = tx(l);
   const rows: unknown[][] = [T.xHead];
-  for (const o of os) {
+  const at = (x: Row) => Date.parse(x.created_at);
+  for (const o of [...os, ...sales.map((v): Row => ({ ...v, in_store: true }))].sort((a, b) => at(a) - at(b))) {
+    if (o.in_store) {
+      const meta = [o.color && pick(o.color, 'name', l), o.size].filter(Boolean).join(', ');
+      const sum = Number(o.price) * Number(o.qty);
+      rows.push([`M${o.id}`, tashkentTime(o.created_at), T.inStore, T.yes, '', '', '', T.store, '', '', '', '', '',
+        `${pick(o, 'name', l)}${meta ? ` (${meta})` : ''} × ${o.qty}`, Number(o.qty), sum, 0, '', 0, sum]);
+      continue;
+    }
     const items = (o.items as Row[]).map((i) => {
       const meta = [i.color && pick(i.color, 'name', l), i.size].filter(Boolean).join(', ');
       return `${pick(i, 'name', l)}${meta ? ` (${meta})` : ''} × ${i.qty}`;
@@ -1219,7 +1265,9 @@ export function buyerNewText(o: Row, s: Row) {
   return msg;
 }
 async function notifyBuyerNew(o: Row, s: Row) {
-  const r = await send(o.tg_user_id, buyerNewText(o, s), {}, 3);
+  const pay = o.payment === 'card' && s.card_number && !o.paid;
+  const kb = pay ? { reply_markup: { inline_keyboard: [[await appButton(tx(o.lang).addReceipt, o.tg_user_id, 'my')]] } } : {};
+  const r = await send(o.tg_user_id, buyerNewText(o, s), kb, 3);
   const status_notice = r.ok ? 'sent' : 'failed';
   await db.from('orders').update({ status_notice }).eq('id', o.id).eq('status', 'new');
   return status_notice;
@@ -1255,6 +1303,68 @@ function storagePath(url: string) {
 async function removePhotos(urls: string[]) {
   const paths = urls.map(storagePath).filter(Boolean) as string[];
   if (paths.length) await db.storage.from(BUCKET).remove(paths);
+}
+
+// ---------------------------------------------------------------- payment receipts
+// What the file really is, by its first bytes: the name and type sent by the app are not proof.
+export function imageType(b: Uint8Array) {
+  const at = (i: number, s: string) => [...s].every((c, k) => b[i + k] === c.charCodeAt(0));
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b[0] === 0x89 && at(1, 'PNG')) return 'image/png';
+  if (at(0, 'RIFF') && at(8, 'WEBP')) return 'image/webp';
+  return null;
+}
+export function receiptCaption(o: Row, l: Lang) {
+  const T = tx(l);
+  return [T.receiptTeam(o.id), `👤 ${whoOf(o)}`, `<b>${T.total}: ${fmt(o.total)} ${T.cur}</b>`, '', T.receiptCheck].join('\n');
+}
+// The buyer adds a photo of the receipt to their own unpaid order; a new photo replaces the old one.
+async function addReceipt(id: number, uid: number, data: string) {
+  const { data: o } = await db.from('orders').select('status, paid, receipt_n').eq('id', id).eq('tg_user_id', uid).maybeSingle();
+  if (!o) throw new Fail('not_found', 404);
+  if (o.status === 'canceled') throw new Fail('closed', 409);
+  if (o.paid) throw new Fail('receipt_paid', 409);
+  if (o.receipt_n >= LIMITS.receipts) throw new Fail('receipt_limit');
+  let bytes = new Uint8Array();
+  if (data.length < 6 * 1024 * 1024) {
+    try { bytes = Uint8Array.from(atob(data), (ch) => ch.charCodeAt(0)); } catch { /* not base64: refused below */ }
+  }
+  const type = imageType(bytes);
+  if (!type || bytes.length > 4 * 1024 * 1024) throw new Fail('image_size');
+  const name = `${crypto.randomUUID()}.${type.split('/')[1].replace('jpeg', 'jpg')}`;
+  const path = `${id}/${name}`;
+  const { error } = await db.storage.from(RECEIPTS).upload(path, bytes, { contentType: type });
+  if (error) throw error;
+  let r: Row;
+  try {
+    r = await rpc('shop_set_receipt', { p_id: id, p_user: uid, p_path: path });
+  } catch (e) {
+    await db.storage.from(RECEIPTS).remove([path]);
+    throw e;
+  }
+  if (r.old) await db.storage.from(RECEIPTS).remove([r.old]);
+  later(tellTeamReceipt(r.order, bytes, name, type));
+  return { id, receipt_at: r.order.receipt_at };
+}
+// The photo goes to the team as a reply to the message about this order, with a button that opens it.
+async function tellTeamReceipt(o: Row, bytes: Uint8Array<ArrayBuffer>, name: string, type: string) {
+  const s = await getSettings();
+  const l: Lang = s.admin_lang === 'ru' ? 'ru' : 'uz';
+  for (const chat_id of await teamTargets(s)) {
+    const m = ((o.admin_msgs ?? []) as Row[]).find((x) => String(x.chat_id) === String(chat_id));
+    const r = await tgFile('sendPhoto', {
+      chat_id: String(chat_id), caption: receiptCaption(o, l), parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [[await appButton(tx(l).openOrder, chat_id, `o_${o.id}`)]] },
+      ...(m ? { reply_parameters: { message_id: m.message_id, allow_sending_without_reply: true } } : {}),
+    }, 'photo', bytes, name, type);
+    if (!r.ok) console.error('receipt', r.description);
+  }
+  await refreshTeamMessages(o, s);
+}
+async function receiptUrl(path: string | null) {
+  if (!path) return null;
+  const { data } = await db.storage.from(RECEIPTS).createSignedUrl(path, 900);
+  return data?.signedUrl ?? null;
 }
 
 // ---------------------------------------------------------------- status changes (bot buttons and mini app)
@@ -1355,7 +1465,16 @@ async function onUpdate(u: Row) {
     const f = await tg('forwardMessage', { chat_id: target, from_chat_id: chat.id, message_id: m.message_id });
     delivered ||= !!f.ok;
   }
-  if (delivered) await send(chat.id, T.forwarded);
+  if (!delivered) return;
+  // A photo from a buyer with an unpaid order is probably a receipt: show where to add it to the order.
+  let hint = false;
+  if (m.photo || m.document) {
+    const { count } = await db.from('orders').select('id', { count: 'exact', head: true })
+      .eq('tg_user_id', m.from.id).eq('paid', false).neq('payment', 'cash').neq('status', 'canceled');
+    hint = !!count;
+  }
+  await send(chat.id, hint ? `${T.forwarded}\n\n${T.receiptHint}` : T.forwarded,
+    hint ? { reply_markup: { inline_keyboard: [[await appButton(T.addReceipt, chat.id, 'my')]] } } : {});
 }
 
 async function onCallback(q: Row) {
@@ -1394,7 +1513,7 @@ async function onCallback(q: Row) {
 // ---------------------------------------------------------------- mini app API
 const ORDER_FIELDS_BUYER =
   'id, created_at, items, subtotal, delivery_price, total, status, delivery, address, payment, paid, courier, delivery_date, delivery_slot, ' +
-  'contact_method, promo_code, discount, rating, rating_comment, zone';
+  'contact_method, promo_code, discount, rating, rating_comment, zone, receipt_at';
 const MANAGER_ACTIONS = ['admin.data', 'admin.orders', 'admin.order', 'admin.set_status', 'admin.retry_notice'];
 
 async function onAction(user: Row, age: number, b: Row) {
@@ -1497,6 +1616,7 @@ async function onAction(user: Row, age: number, b: Row) {
         .eq('tg_user_id', user.id).gte('created_at', since);
       if ((count ?? 0) >= 5) throw new Fail('too_many', 429);
     }
+    await rpc('shop_end_sales', {});
     const s = await getSettings();
     const ids = [...new Set(((b.items ?? []) as Row[]).map((i) => Number(i?.id)).filter(Boolean))].slice(0, LIMITS.lines);
     const { data: products, error: pe } = await db.from('products').select('*').in('id', ids.length ? ids : [0]);
@@ -1524,6 +1644,7 @@ async function onAction(user: Row, age: number, b: Row) {
   }
 
   if (action === 'cancel') return await cancelByBuyer(Math.floor(Number(b.id)) || 0, user.id);
+  if (action === 'receipt') return await addReceipt(Math.floor(Number(b.id)) || 0, user.id, String(b.data ?? ''));
 
   // Products the buyer opened or put in the cart, for the owner's report. The team's own visits do not count.
   if (action === 'seen') {
@@ -1540,6 +1661,7 @@ async function onAction(user: Row, age: number, b: Row) {
 
   switch (action) {
     case 'admin.data': {
+      if (role === 'owner') await rpc('shop_end_sales', {});
       const [c, p, s, st] = await Promise.all([
         db.from('categories').select('*').order('sort').order('id'),
         db.from('products').select('*').order('sort').order('id', { ascending: false }),
@@ -1577,7 +1699,7 @@ async function onAction(user: Row, age: number, b: Row) {
     case 'admin.order': {
       const { data } = await db.from('orders').select('*').eq('id', Number(b.id)).maybeSingle();
       if (!data) throw new Fail('not_found', 404);
-      return { order: data };
+      return { order: { ...data, receipt_url: await receiptUrl(data.receipt) } };
     }
     case 'admin.set_status': {
       const to = String(b.status);
@@ -1617,8 +1739,30 @@ async function onAction(user: Row, age: number, b: Row) {
       later(productChanged(Number(b.id)));
       return r;
     }
+    // Sold in the shop itself: the pieces leave the stock and the sale goes to the report.
+    case 'admin.store_sale': {
+      const nonce = String(b.nonce ?? '');
+      if (!/^[\w-]{8,64}$/.test(nonce)) throw new Fail('stale', 409);
+      const key = String(b.key ?? '|');
+      const qty = Math.floor(Number(b.qty));
+      const price = Math.round(Number(b.price));
+      if (!(qty >= 1 && qty <= 999)) throw new Fail('bad_amount');
+      if (!(price >= 1 && price <= 1e9)) throw new Fail('bad_price');
+      const r = await rpc('shop_store_sale', { s: { id: Number(b.id), key, qty, price, nonce, sold_by: user.id } });
+      if (!r.duplicate && r.sale.took_stock) {
+        await sendStockAlerts([{ id: r.product.id, key, before: r.before, after: r.after }], [r.product], await getSettings());
+      }
+      return { sale: r.sale, product: r.product };
+    }
+    case 'admin.store_undo': {
+      const r = await rpc('shop_store_undo', { p_id: Number(b.id) });
+      if (r.returned) later(productChanged(Number(r.sale.product_id)));
+      return { sale: r.sale, product: r.product ?? null };
+    }
     case 'admin.save_product': {
       const p = cleanProduct(b.product ?? {});
+      // An editor opened before the sale ended must not bring the lower price back for good.
+      if (p.sale_until && p.sale_until < deliveryClock().today) throw new Fail('sale_date');
       const id = Number(b.product?.id) || null;
       const { data: old } = id ? await db.from('products').select('photos').eq('id', id).maybeSingle() : { data: null };
       if (id && !old) throw new Fail('not_found', 404);
@@ -1692,14 +1836,16 @@ async function onAction(user: Row, age: number, b: Row) {
       const since = periodSince(period);
       let q = db.from('orders').select('*').order('id').limit(5000);
       if (since) q = q.gte('created_at', since);
-      const { data: os, error } = await q;
-      if (error) throw error;
+      let sq = db.from('store_sales').select('*').is('canceled_at', null).order('id').limit(5000);
+      if (since) sq = sq.gte('created_at', since);
+      const [{ data: os, error }, { data: sales, error: se }] = await Promise.all([q, sq]);
+      if (error || se) throw error ?? se;
       const T = tx(l);
       const name = `${l === 'ru' ? 'zakazy' : 'buyurtmalar'}-${deliveryClock().today}.xlsx`;
-      const r = await tgFile('sendDocument', { chat_id: String(user.id), caption: T.exportCaption((os ?? []).length, T.periods[period]) },
-        'document', ordersXlsx(os ?? [], l), name, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      const r = await tgFile('sendDocument', { chat_id: String(user.id), caption: T.exportCaption((os ?? []).length, (sales ?? []).length, T.periods[period]) },
+        'document', ordersXlsx(os ?? [], l, sales ?? []), name, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       if (!r.ok) throw new Fail('export_send');
-      return { count: (os ?? []).length };
+      return { count: (os ?? []).length + (sales ?? []).length };
     }
     case 'admin.digest': {
       const s = await getSettings();

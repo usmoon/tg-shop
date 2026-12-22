@@ -480,3 +480,73 @@ Deno.test('the first message to the buyer says pickup or delivery', () => {
   assert((srv as Any).buyerNewText({ ...o, delivery: 'delivery' }, {}).includes('Доставка: 23.12.2026'));
   assert((srv as Any).buyerNewText({ ...o, lang: 'uz' }, {}).includes('Olib ketish: 23.12.2026'));
 });
+
+// ---------------------------------------------------------------- v7: shop sales, receipts, a sale with an end
+Deno.test('the last day of a sale is kept only with a lower price and only as a real day', () => {
+  const base = { ...shirt, price: 80000, old_price: 100000 };
+  const until = (x: Any) => sides.map(([, m]) => (m as Any).cleanProduct({ ...base, ...x }).sale_until);
+  assertEquals(until({ sale_until: '2026-12-28' }), ['2026-12-28', '2026-12-28']);
+  assertEquals(until({ sale_until: '2026-12-28', old_price: null }), [null, null]);
+  assertEquals(until({ sale_until: '2026-12-28', old_price: 80000 }), [null, null]);
+  for (const bad of ['2026-02-31', '28.12.2026', '', null, undefined, 5]) assertEquals(until({ sale_until: bad }), [null, null]);
+});
+
+Deno.test('the storefront brings the regular price back when the last day has passed', () => {
+  const p = { id: 1, price: 80000, old_price: 100000, sale_until: '2026-12-22' };
+  assertEquals(web.endSale(p, '2026-12-22'), p);
+  assertEquals(web.endSale(p, '2026-12-23'), { id: 1, price: 100000, old_price: null, sale_until: null });
+  const open = { id: 2, price: 80000, old_price: 100000, sale_until: null };
+  assertEquals(web.endSale(open, '2030-01-01'), open);
+});
+
+Deno.test('an order made at a price that is no longer valid is refused on both sides', () => {
+  for (const [name, m] of sides) {
+    const build = (shown: unknown) => code(() => (m as Any).buildOrder([shirt, bag], settings, body(shown === undefined ? {} : { shown }), clock));
+    assertEquals(build(250000), 'ok', name);
+    assertEquals(build(undefined), 'ok', `${name}: an older mini app does not send the sum`);
+    assertEquals(build(200000), 'stale', name);
+  }
+});
+
+Deno.test('the end of the sale is in the channel post and the shared card', () => {
+  const p = { ...shirt, price: 80000, old_price: 100000, sale_until: '2026-12-28' };
+  assert((srv as Any).shareCaption(p, 'ru', '').includes('⏳ Скидка до 28.12 включительно'));
+  assert((srv as Any).shareCaption(p, 'uz', '').includes('⏳ Chegirma 28.12 kunining oxirigacha'));
+  assert(!(srv as Any).shareCaption({ ...p, sale_until: null }, 'ru', '').includes('⏳'));
+});
+
+Deno.test('a receipt must really be a photo; the team sees which order it is for', () => {
+  const type = (...b: number[]) => (srv as Any).imageType(Uint8Array.from(b));
+  assertEquals(type(0xff, 0xd8, 0xff, 0xe0), 'image/jpeg');
+  assertEquals(type(0x89, 0x50, 0x4e, 0x47, 0x0d), 'image/png');
+  assertEquals(type(...[...'RIFF0000WEBP'].map((c) => c.charCodeAt(0))), 'image/webp');
+  assertEquals([type(), type(0x25, 0x50, 0x44, 0x46), type(...[...'<html>'].map((c) => c.charCodeAt(0)))], [null, null, null]);
+  const o = { id: 7, customer_name: 'Ali <b>', tg_user_id: 55, tg_username: 'ali', total: 350000 };
+  const ru = (srv as Any).receiptCaption(o, 'ru');
+  assert(ru.startsWith('🧾 <b>Чек к заказу №7</b>\n👤 Ali &lt;b&gt; · @ali · #u55\n<b>Итого: 350 000 сум</b>'));
+  assert((srv as Any).receiptCaption(o, 'uz').startsWith('🧾 <b>№7 buyurtma uchun chek</b>'));
+  const full = { ...o, status: 'new', phone: '+998', payment: 'card', delivery: 'pickup', items: [], subtotal: 1, delivery_price: 0 };
+  assert((srv as Any).orderText({ ...full, receipt_at: '2026-12-22' }, 'ru').includes('🧾 Чек приложен'));
+  assert(!(srv as Any).orderText({ ...full, receipt_at: '2026-12-22', paid: true }, 'ru').includes('🧾'));
+});
+
+Deno.test('shop sales in the summary and in the Excel file', async () => {
+  const d = { orders: 2, canceled: 0, revenue: 500000, items: 4, store_n: 1, store_revenue: 180000, low_n: 0, out_n: 0 };
+  const ru = (srv as Any).digestText(d, 'ru', '21.12', 2);
+  assert(ru.includes('💰 Выручка: 500 000 сум · средний чек 160 000'), 'the average is for orders only');
+  assert(ru.includes('📦 Продано: 4 шт.\n🏬 Из них в магазине: продаж 1 · 180 000 сум'));
+  const only = (srv as Any).digestText({ ...d, orders: 0, revenue: 180000 }, 'uz', '21.12', 2);
+  assert(only.includes('Kecha buyurtma bo‘lmadi') && only.includes('💰 Tushum: 180 000 so‘m\n') && only.includes('🏬 Shundan do‘konda: 1 ta savdo'));
+
+  const { unzipSync, strFromU8 } = await import('npm:fflate@0.8.2');
+  const o = {
+    id: 1001, created_at: '2026-12-22T10:00:00Z', status: 'new', paid: false, customer_name: 'Ali', phone: '+998', tg_user_id: 5, delivery: 'pickup',
+    address: '', payment: 'cash', items: [], subtotal: 1, delivery_price: 0, total: 1, comment: '',
+  };
+  const v = { id: 3, created_at: '2026-12-22T09:00:00Z', name_uz: 'Sumka', name_ru: 'Сумка', color: { name_uz: 'Qora', name_ru: 'Чёрный' }, size: null, qty: 2, price: 90000 };
+  const sheet = strFromU8(unzipSync((srv as Any).ordersXlsx([o], 'ru', [v]))['xl/worksheets/sheet1.xml']);
+  const at = (x: string) => sheet.indexOf(x);
+  assert(at('>M3<') > 0 && at('>M3<') < at('<v>1001</v>'), 'one list by time');
+  assert(sheet.includes('Продано в магазине') && sheet.includes('Сумка (Чёрный) × 2'));
+  assert(sheet.includes('<c r="P2" s="2"><v>180000</v></c>') && sheet.includes('<c r="T2" s="2"><v>180000</v></c>'), 'sums in the same columns as orders');
+});

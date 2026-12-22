@@ -420,3 +420,103 @@ Deno.test('cancel and view functions are closed to the public key', async () => 
   await assertRejects(() => rpc(db, 'shop_view_stats', null, '{}'), Error, 'permission denied');
   await assertRejects(() => rpc(db, 'shop_viewer', 1), Error, 'permission denied');
 });
+
+// ---------- v7 ----------
+const sale = (id: number, extra: Record<string, unknown> = {}) =>
+  ({ id, key: '#111111|M', qty: 1, price: 90000, nonce: crypto.randomUUID(), sold_by: 99, ...extra });
+
+Deno.test('a sale in the shop takes stock once, is in the report and the summary, and can be undone once', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 3, '#111111|L': 1 } });
+  await rpc(db, 'shop_place_order', order(1, [line(p, '#111111|L', 1)]));
+  const req = sale(p.id, { qty: 2 });
+  const a = await rpc(db, 'shop_store_sale', req);
+  assertEquals([a.before, a.after, a.duplicate, a.product.stock['#111111|M'], a.sale.took_stock], [3, 1, false, 1, true]);
+  assertEquals([a.sale.size, a.sale.color.name_ru, a.sale.color.photos], ['M', 'Чёрный', undefined]);
+  const again = await rpc(db, 'shop_store_sale', req);
+  assertEquals([again.duplicate, again.sale.id], [true, a.sale.id], 'a repeated tap is the same sale');
+  assertEquals((await stockOf(db, p.id))['#111111|M'], 1);
+
+  const r = await rpc(db, 'shop_report', null);
+  assertEquals([r.orders, r.revenue, r.paid, r.items], [1, 280000, 180000, 3]);
+  assertEquals([r.store_n, r.store_items, r.store_revenue], [1, 2, 180000]);
+  assertEquals([r.top.length, r.top[0].qty, r.top[0].amount], [1, 3, 280000]);
+  assertEquals([r.store[0].id, r.store[0].amount, r.store[0].size], [a.sale.id, 180000, 'M']);
+  const day = [new Date(Date.now() - 86400e3).toISOString(), new Date(Date.now() + 1000).toISOString(), 2];
+  const d = await rpc(db, 'shop_digest', ...day);
+  assertEquals([d.orders, d.revenue, d.items, d.store_n, d.store_revenue, d.top.qty], [1, 280000, 3, 1, 180000, 3]);
+
+  const u = await rpc(db, 'shop_store_undo', a.sale.id);
+  assertEquals([u.changed, u.returned, u.product.stock['#111111|M']], [true, true, 3]);
+  assertEquals((await rpc(db, 'shop_store_undo', a.sale.id)).changed, false);
+  assertEquals((await stockOf(db, p.id))['#111111|M'], 3, 'the stock comes back once');
+  const after = await rpc(db, 'shop_report', null);
+  assertEquals([after.revenue, after.store_n, after.store], [100000, 0, []]);
+});
+
+Deno.test('a sale in the shop: not more than there is, any price, products without counted stock', async () => {
+  const db = await freshDb();
+  const p = await product(db, {});
+  await assertRejects(() => rpc(db, 'shop_store_sale', sale(p.id, { qty: 3 })), Error, 'unavailable');
+  await assertRejects(() => rpc(db, 'shop_store_sale', sale(p.id, { key: '#111111|XXL' })), Error, 'stale');
+  await assertRejects(() => rpc(db, 'shop_store_sale', sale(p.id, { qty: 0 })), Error, 'bad_amount');
+  await assertRejects(() => rpc(db, 'shop_store_sale', sale(p.id, { price: 0 })), Error, 'bad_price');
+  await assertRejects(() => rpc(db, 'shop_store_sale', sale(999)), Error, 'not_found');
+  assertEquals(await stockOf(db, p.id), { '#111111|M': 2, '#111111|L': 1 });
+  assertEquals((await one(db, 'select count(*)::int as n from public.store_sales')).n, 0);
+
+  const q = await product(db, { track_stock: false, stock: {}, name_ru: 'Сумка' });
+  const s = await rpc(db, 'shop_store_sale', sale(q.id, { key: '|', qty: 4 }));
+  assertEquals([s.sale.took_stock, s.before, s.sale.size, s.sale.color], [false, null, null, null]);
+  // A deleted product stays in the report under its name; undoing has no stock to return.
+  await db.query('delete from public.products where id = $1', [q.id]);
+  const r = await rpc(db, 'shop_report', null);
+  assertEquals([r.store_n, r.revenue, r.top[0].name_ru], [1, 360000, 'Сумка']);
+  assertEquals((await rpc(db, 'shop_store_undo', s.sale.id)).returned, false);
+});
+
+Deno.test('a payment receipt: only for the buyer’s own open unpaid order, five times at most', async () => {
+  const db = await freshDb();
+  const p = await product(db, {});
+  const { order: o } = await rpc(db, 'shop_place_order', order(7, [line(p, '#111111|M', 1)], { payment: 'card' }));
+  await assertRejects(() => rpc(db, 'shop_set_receipt', o.id, 8, 'x/1.jpg'), Error, 'not_found');
+  const a = await rpc(db, 'shop_set_receipt', o.id, 7, 'x/1.jpg');
+  assertEquals([a.old, a.order.receipt, a.order.receipt_n], [null, 'x/1.jpg', 1]);
+  assert(a.order.receipt_at);
+  assertEquals((await rpc(db, 'shop_set_receipt', o.id, 7, 'x/2.jpg')).old, 'x/1.jpg', 'the replaced photo can be deleted');
+  await db.query('update public.orders set paid = true where id = $1', [o.id]);
+  await assertRejects(() => rpc(db, 'shop_set_receipt', o.id, 7, 'x/3.jpg'), Error, 'receipt_paid');
+  await db.query('update public.orders set paid = false, receipt_n = 5 where id = $1', [o.id]);
+  await assertRejects(() => rpc(db, 'shop_set_receipt', o.id, 7, 'x/3.jpg'), Error, 'receipt_limit');
+  await rpc(db, 'shop_set_status', o.id, null, 'canceled', null);
+  await assertRejects(() => rpc(db, 'shop_set_receipt', o.id, 7, 'x/3.jpg'), Error, 'closed');
+  assertEquals((await one(db, `select public from storage.buckets where id = 'receipts'`)).public, false);
+});
+
+Deno.test('a sale with an end: the last day still counts, the next day the regular price is back', async () => {
+  const db = await freshDb();
+  const day = async (n: number) => (await one(db, `select to_char((now() at time zone 'Asia/Tashkent')::date + $1::int, 'YYYY-MM-DD') as d`, [n])).d;
+  const over = await product(db, { price: 80000, old_price: 100000, sale_until: await day(-1) });
+  const last = await product(db, { price: 80000, old_price: 100000, sale_until: await day(0) });
+  const open = await product(db, { price: 80000, old_price: 100000, sale_until: null });
+  assertEquals(await rpc(db, 'shop_end_sales'), [over.id]);
+  const get = (id: number) => one(db, 'select price, old_price, sale_until::text, version from public.products where id = $1', [id]);
+  assertEquals(await get(over.id), { price: 100000, old_price: null, sale_until: null, version: over.version + 1 });
+  assertEquals(await get(last.id), { price: 80000, old_price: 100000, sale_until: await day(0), version: last.version });
+  assertEquals((await get(open.id)).price, 80000);
+  assertEquals(await rpc(db, 'shop_end_sales'), []);
+  // The editor changes and clears the day.
+  const fields = { ...last, sale_until: await day(3) };
+  assertEquals((await rpc(db, 'shop_save_product', last.id, fields, last.stock)).product.sale_until, await day(3));
+  assertEquals((await rpc(db, 'shop_save_product', last.id, { ...fields, sale_until: null }, last.stock)).product.sale_until, null);
+});
+
+Deno.test('shop sales, receipts and the end of sales are closed to the public key', async () => {
+  const db = await freshDb();
+  await db.exec('set role anon');
+  await assertRejects(() => db.query('select * from public.store_sales'), Error, 'permission denied');
+  await assertRejects(() => rpc(db, 'shop_store_sale', {}), Error, 'permission denied');
+  await assertRejects(() => rpc(db, 'shop_store_undo', 1), Error, 'permission denied');
+  await assertRejects(() => rpc(db, 'shop_set_receipt', 1, 1, 'x'), Error, 'permission denied');
+  await assertRejects(() => rpc(db, 'shop_end_sales'), Error, 'permission denied');
+});

@@ -73,3 +73,39 @@ Deno.test('demo: the buyer cancels a new order, the stock goes back; the report 
   const { views } = await demoCall('admin.report', { period: '30d' });
   assert(views.viewers > 0 && views.items.length > 3);
 });
+
+Deno.test('demo: a sale in the shop, a receipt in the order, a sale with an end', async () => {
+  const find = async (id: number) => (await demoCall('admin.data')).products.find((x: { id: number }) => x.id === id);
+  const p = (await demoCatalog()).products.find((x: { track_stock: boolean; sizes: string[] }) => x.track_stock && x.sizes.length);
+  const key = variantKeys(p).find((k: string) => p.stock[k] >= 2)!;
+  const [color, size] = key.split('|');
+  const was = (await demoCall('admin.report', { period: 'all' })).report;
+  const req = { id: p.id, key, qty: 2, price: 1000, nonce: crypto.randomUUID() };
+  const s = await demoCall('admin.store_sale', req);
+  assertEquals((await demoCall('admin.store_sale', req)).sale.id, s.sale.id);
+  assertEquals((await find(p.id)).stock[key], p.stock[key] - 2);
+  await assertRejects(() => demoCall('admin.store_sale', { ...req, nonce: 'other-nonce', qty: 900 }), Error, 'unavailable');
+  await assertRejects(() => demoCall('admin.store_sale', { ...req, nonce: 'other-nonce', price: 0 }), Error, 'bad_price');
+  const { report } = await demoCall('admin.report', { period: 'all' });
+  assertEquals([report.store_n, report.revenue - was.revenue, report.items - was.items], [1, 2000, 2]);
+  await demoCall('admin.store_undo', { id: s.sale.id });
+  await demoCall('admin.store_undo', { id: s.sale.id });
+  assertEquals((await find(p.id)).stock[key], p.stock[key]);
+
+  const o = await demoCall('order', {
+    items: [{ id: p.id, size: size || null, color: color || null, qty: 1 }], shown: p.price, lang: 'ru', nonce: crypto.randomUUID(), customer: customer({ payment: 'card' }),
+  });
+  const { receipt_at } = await demoCall('receipt', { id: o.id, data: 'AAAA' });
+  const mine = (await demoCall('my_orders')).orders.find((x: { id: number }) => x.id === o.id);
+  assertEquals([mine.receipt_at, mine.receipt], [receipt_at, undefined], 'the buyer’s list has only the time');
+  assertEquals((await demoCall('admin.order', { id: o.id })).order.receipt_url, 'data:image/jpeg;base64,AAAA');
+  await demoCall('admin.set_paid', { id: o.id, paid: true });
+  await assertRejects(() => demoCall('receipt', { id: o.id, data: 'AAAA' }), Error, 'receipt_paid');
+
+  const { today } = deliveryClock();
+  const full = await find(p.id);
+  const save = (x: Record<string, unknown>) => demoCall('admin.save_product', { product: { ...full, price: 50000, old_price: 70000, ...x }, base: full.stock });
+  assertEquals((await save({ sale_until: today })).product.sale_until, today);
+  await assertRejects(() => save({ sale_until: '2020-01-01' }), Error, 'sale_date');
+  assertEquals((await find(p.id)).price, 50000);
+});

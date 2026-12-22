@@ -7,7 +7,7 @@ import * as api from './api.js';
 import { icon } from './icons.js';
 import {
   cleanCourier, totalStock, variantKeys, vkey, photosFor, LIMITS, STATUSES, parseSizeChart, REMIND_HOURS, cleanCode, DIGEST_HOURS, LOW_STOCK,
-  isWeak, weakReason, WEAK_VIEWERS,
+  isWeak, weakReason, WEAK_VIEWERS, deliveryClock,
 } from './shared.js';
 
 const QUICK_COLORS = [
@@ -72,9 +72,10 @@ export function installAdmin(ctx) {
   S.sedit = null;
   S.zedit = null;
   S.cour = null;
+  S.sell = null; // a sale made in the shop: { id, color, size, qty, price, nonce }
   S.saving = false;
 
-  const adminScreens = ['admin', 'adm_order', 'adm_courier', 'adm_product', 'adm_cat', 'adm_restock', 'adm_promo', 'adm_zone'];
+  const adminScreens = ['admin', 'adm_order', 'adm_courier', 'adm_product', 'adm_cat', 'adm_restock', 'adm_sell', 'adm_promo', 'adm_zone'];
   const onAdmin = () => adminScreens.includes(cur().name);
   const isOwner = () => S.role === 'owner';
   const fail = (e) => { TG.haptic.err(); TG.alertBox(errText(e)); };
@@ -186,7 +187,7 @@ export function installAdmin(ctx) {
             : zoneTerm(o) ? `<div class="row-sub">🗓 ${esc(L(o.zone, 'name'))} · ${esc(zoneTerm(o))}</div>` : ''}
         </div>
         <div class="row-end"><b>${fmt(o.total)}</b><span class="pill st-${o.status}">${t(`st_${o.status}`)}</span>
-          ${o.paid ? `<span class="paid-tag on">${t('paid')}</span>` : ''}${warn ? `<span class="warn-tag" title="${t('noticeFailed')}">!</span>` : ''}</div>
+          ${o.paid ? `<span class="paid-tag on">${t('paid')}</span>` : o.receipt_at && o.status !== 'canceled' ? `<span class="paid-tag rc">${t('receipt')}</span>` : ''}${warn ? `<span class="warn-tag" title="${t('noticeFailed')}">!</span>` : ''}</div>
       </button>`;
     }).join('');
     return `<div class="sec">${rows}</div>${S.adm.more ? `<div class="more-wrap"><button class="secondary" data-act="adm-more">${t('loadMore')}</button></div>` : ''}`;
@@ -216,6 +217,8 @@ export function installAdmin(ctx) {
 
   const orderById = (id) => (S.adm.cur?.id === id ? S.adm.cur : S.adm.orders?.find((x) => x.id === id));
   function putOrder(o) {
+    // Only admin.order sends the link to the receipt photo; keep it while the photo is the same.
+    if (o.receipt && !o.receipt_url && S.adm.cur?.id === o.id && S.adm.cur.receipt === o.receipt) o.receipt_url = S.adm.cur.receipt_url;
     S.adm.cur = o;
     const i = S.adm.orders?.findIndex((x) => x.id === o.id) ?? -1;
     if (i >= 0) S.adm.orders[i] = o;
@@ -232,6 +235,7 @@ export function installAdmin(ctx) {
   }
   function openOrder(id) {
     S.adm.orderErr = null;
+    S.adm.receiptBig = false;
     if (S.adm.cur?.id !== id) S.adm.cur = null;
     go('adm_order', { id });
     fetchOrder(id);
@@ -241,6 +245,16 @@ export function installAdmin(ctx) {
   const kv = (k, v, raw = false) => (v ? `<div class="kv"><span>${esc(k)}</span><span>${raw ? v : esc(v)}</span></div>` : '');
   const notice = (text, id, kind) =>
     `<div class="notice">${icon.x}<span>${esc(text)}</span><button class="btn ghost sm" data-act="adm-retry" data-id="${id}" data-k="${kind}">${icon.refresh}${t('resend')}</button></div>`;
+
+  // The receipt the buyer added, right above "mark as paid". A tap shows it in full.
+  function receiptRow(o) {
+    if (!o.receipt_at) return '';
+    const photo = o.receipt_url
+      ? `<button class="rcpt-img${S.adm.receiptBig ? ' big' : ''}" data-act="adm-receipt" aria-expanded="${!!S.adm.receiptBig}" aria-label="${t('receiptOpen')}"><img src="${esc(o.receipt_url)}" alt="${t('receipt')}"></button>`
+      : o.receipt_url === null ? `<div class="sec-f">${t('receiptGone')}</div>` : spinner();
+    return `${kv(t('receipt'), dateStr(o.receipt_at))}${photo}`;
+  }
+  A['adm-receipt'] = () => { S.adm.receiptBig = !S.adm.receiptBig; TG.haptic.sel(); render(); };
 
   V.adm_order = {
     title: (r) => `№${r.id}`,
@@ -292,6 +306,7 @@ export function installAdmin(ctx) {
         <div class="sec-h">${t('payment')}</div>
         <div class="sec">
           ${kv(t('payLbl'), t(`pay_${o.payment}`))}
+          ${receiptRow(o)}
           ${paidRow}
         </div>
         ${o.comment ? `<div class="sec-h">${t('comment')}</div><div class="sec"><div class="kv"><span>${esc(o.comment)}</span></div></div>` : ''}
@@ -433,7 +448,7 @@ export function installAdmin(ctx) {
       return `<button class="row" data-act="adm-restock" data-id="${x.p.id}" data-key="${esc(x.key)}">
         <div class="row-img">${ph ? `<img src="${esc(ph)}" alt="" loading="lazy">` : ''}</div>
         <div class="row-main"><div class="row-title">${esc(L(x.p, 'name'))}</div><div class="row-sub">${x.c ? `<i class="dot" style="background:${esc(x.c.hex)}"></i>` : ''}${esc(meta || '—')}</div></div>
-        <div class="row-end"><b class="qty-n${x.qty === 0 ? ' out' : x.qty <= lowLimit() ? ' low' : ''}">${x.qty}</b></div>${icon.plus}
+        <div class="row-end"><b class="qty-n${x.qty === 0 ? ' out' : x.qty <= lowLimit() ? ' low' : ''}">${x.qty}</b></div>${icon.chev}
       </button>`;
     }).join('')}</div>`;
   }
@@ -454,27 +469,148 @@ export function installAdmin(ctx) {
     const c = p.colors?.find((x) => x.hex === hex);
     return [c && L(c, 'name'), size].filter(Boolean).join(' · ');
   };
+  // One variant: sold in the shop, or new pieces came. From the "running out" message it opens on restocking.
   A['adm-restock'] = (d) => {
+    const p = S.adm.data.products.find((x) => x.id === Number(d.id));
+    const [hex, size] = d.key.split('|');
     S.adm.restockAmt = '';
+    S.adm.stockMode = S.adm.stockProduct || !(Number(p?.stock?.[d.key]) > 0) ? 'add' : 'sell';
+    if (p) startSale(p, hex || null, size || null);
     go('adm_restock', { id: Number(d.id), key: d.key });
   };
+  A['stock-mode'] = (d) => { S.adm.stockMode = d.v; TG.haptic.sel(); render(); };
   V.adm_restock = {
-    title: () => t('restockTitle'),
+    title: () => t(S.adm.stockMode === 'sell' ? 'soldInStore' : 'restockTitle'),
     html(r) {
       const p = S.adm.data?.products.find((x) => x.id === r.id);
       if (!p) return spinner();
       const now = Number(p.stock?.[r.key]) || 0;
       const photo = photosFor(p, r.key.split('|')[0])[0] || '';
-      return `<h1 class="page-title">${t('restockTitle')}</h1>
+      const selling = S.adm.stockMode === 'sell';
+      const modes = `<div class="chips sub">${[['sell', 'soldBtn'], ['add', 'restockTitle']].map(([k, label]) =>
+        `<button class="chip${S.adm.stockMode === k ? ' on' : ''}" data-act="stock-mode" data-v="${k}" aria-pressed="${S.adm.stockMode === k}">${t(label)}</button>`).join('')}</div>`;
+      return `<h1 class="page-title">${t(selling ? 'soldInStore' : 'restockTitle')}</h1>${modes}
         <div class="sec"><div class="row" style="cursor:default">
           <div class="row-img">${photo ? `<img src="${esc(photo)}" alt="">` : ''}</div>
           <div class="row-main"><div class="row-title">${esc(L(p, 'name'))}</div><div class="row-sub">${esc(variantName(p, r.key) || '—')}</div></div>
           <div class="row-end"><b class="qty-n${now === 0 ? ' out' : now <= 2 ? ' low' : ''}">${now}</b></div></div></div>
-        <div class="sec-h">${t('restockAmount')}</div>
+        ${selling ? saleForm(p) : `<div class="sec-h">${t('restockAmount')}</div>
         <div class="sec"><label class="field"><input class="in" inputmode="numeric" data-bind="adm.restockAmt" data-live value="${esc(S.adm.restockAmt)}" placeholder="0" maxlength="6" aria-label="${t('restockAmount')}"></label></div>
-        <div class="sec-f" id="rs-prev">${t('restockWas', now, now + num(S.adm.restockAmt))}</div>`;
+        <div class="sec-f" id="rs-prev">${t('restockWas', now, now + num(S.adm.restockAmt))}</div>`}`;
     },
-    main: () => ({ text: t('restockTitle'), onClick: saveRestock, progress: S.saving }),
+    main: () => (S.adm.stockMode === 'sell' ? saleMain() : { text: t('restockTitle'), onClick: saveRestock, progress: S.saving }),
+  };
+
+  // ---------- sold in the shop itself ----------
+  function startSale(p, color, size) {
+    S.sell = { id: p.id, color, size, qty: '1', price: p.price ? String(p.price) : '', nonce: crypto.randomUUID() };
+  }
+  const saleProduct = () => S.adm.data?.products.find((x) => x.id === S.sell?.id);
+  const saleLeft = (p) => (p.track_stock ? Number(p.stock?.[vkey(S.sell.color, S.sell.size)]) || 0 : null);
+  const saleSum = () => num(S.sell.qty) * num(S.sell.price);
+  const saleReady = (p) => (!p.colors?.length || S.sell.color) && (!p.sizes?.length || S.sell.size);
+  function salePreview(p) {
+    const left = saleLeft(p);
+    const qty = num(S.sell.qty);
+    if (left === null || !saleReady(p)) return '';
+    return left < qty ? t('saleNoStock', left) : t('saleWas', left, left - qty);
+  }
+  function saleForm(p) {
+    return `<div class="sec-h">${t('saleHow')}</div>
+      <div class="sec">
+        ${field(t('saleQty'), 'sell.qty', S.sell.qty, 'inputmode="numeric" maxlength="3" data-live')}
+        ${field(`${t('salePrice')}, ${t('cur')}`, 'sell.price', S.sell.price, 'inputmode="numeric" maxlength="10" data-live')}
+      </div>
+      <div class="sec-f" id="sale-prev" aria-live="polite">${salePreview(p)}</div>
+      <div class="sec-f">${t(p.track_stock ? 'saleHint' : 'saleHintFree')}</div>`;
+  }
+  const saleMain = () => {
+    const p = saleProduct();
+    if (!p) return null;
+    return { text: saleSum() ? `${t('soldBtn')} · ${money(saleSum())}` : t('soldBtn'), onClick: saveSale, progress: S.saving };
+  };
+  // From the product editor: choose the variant first (also for products without counted stock).
+  A['adm-sell'] = () => {
+    const p = S.adm.data.products.find((x) => x.id === cur().id);
+    if (!p) return;
+    startSale(p, p.colors?.length === 1 ? p.colors[0].hex : null, p.sizes?.length === 1 ? p.sizes[0] : null);
+    go('adm_sell', { id: p.id });
+  };
+  A['sell-color'] = (d) => { S.sell.color = d.v; TG.haptic.sel(); render(); };
+  A['sell-size'] = (d) => { S.sell.size = d.v; TG.haptic.sel(); render(); };
+  V.adm_sell = {
+    title: () => t('soldInStore'),
+    html() {
+      const p = saleProduct();
+      if (!p) return spinner();
+      const photo = photosFor(p, S.sell.color)[0] || '';
+      const left = saleReady(p) ? saleLeft(p) : null;
+      const chips = (act, list, on) => `<div class="chips sub">${list.map(([v, label]) =>
+        `<button class="chip${v === on ? ' on' : ''}" data-act="${act}" data-v="${esc(v)}" aria-pressed="${v === on}">${label}</button>`).join('')}</div>`;
+      return `<h1 class="page-title">${t('soldInStore')}</h1>
+        <div class="sec"><div class="row" style="cursor:default">
+          <div class="row-img">${photo ? `<img src="${esc(photo)}" alt="">` : ''}</div>
+          <div class="row-main"><div class="row-title">${esc(L(p, 'name'))}</div><div class="row-sub">${money(p.price)}</div></div>
+          ${left !== null ? `<div class="row-end"><b class="qty-n${left === 0 ? ' out' : left <= 2 ? ' low' : ''}">${left}</b></div>` : ''}</div></div>
+        ${p.colors?.length ? `<div class="sec-h">${t('color')}</div>${chips('sell-color', p.colors.map((c) => [c.hex, `<i class="dot" style="background:${esc(c.hex)}"></i>${esc(L(c, 'name') || c.hex)}`]), S.sell.color)}` : ''}
+        ${p.sizes?.length ? `<div class="sec-h">${t('size')}</div>${chips('sell-size', p.sizes.map((z) => [z, esc(z)]), S.sell.size)}` : ''}
+        ${saleForm(p)}`;
+    },
+    main: () => saleMain(),
+  };
+  async function saveSale() {
+    const p = saleProduct();
+    if (S.saving || !p) return;
+    const qty = num(S.sell.qty);
+    const price = num(S.sell.price);
+    const left = saleLeft(p);
+    const bad = p.colors?.length && !S.sell.color ? t('saleNeedColor')
+      : p.sizes?.length && !S.sell.size ? t('chooseSize')
+      : qty < 1 ? t('saleQty')
+      : price < 1 ? t('needSalePrice')
+      : left !== null && left < qty ? t('saleNoStock', left) : '';
+    if (bad) { TG.haptic.err(); toast(bad); return; }
+    S.saving = true;
+    ctx.updateMain();
+    try {
+      const r = await api.call('admin.store_sale', { id: p.id, key: vkey(S.sell.color, S.sell.size), qty, price, nonce: S.sell.nonce });
+      putProduct(r.product);
+      S.saving = false;
+      TG.haptic.ok();
+      toast(t('saleDone', r.sale.qty, money(r.sale.qty * r.sale.price)));
+      reloadCatalog().catch(() => {});
+      back();
+    } catch (e) {
+      S.saving = false;
+      ctx.updateMain();
+      if (e.message === 'stale' || e.message === 'unavailable') { TG.haptic.err(); toast(t('saleStale')); load(); } else fail(e);
+    }
+  }
+  function putProduct(p) {
+    const i = p ? S.adm.data.products.findIndex((x) => x.id === p.id) : -1;
+    if (i >= 0) S.adm.data.products[i] = p;
+    // The editor under this screen shows the new stock too; what the owner typed there stays as a change to it.
+    if (i >= 0 && S.edit?.id === p.id) {
+      for (const [k, n] of Object.entries(p.stock || {})) {
+        if (S.edit.stock[k] === String(S.edit.base[k] ?? '')) S.edit.stock[k] = String(n);
+        else if (S.edit.stock[k] !== undefined) S.edit.stock[k] = String(Math.max(0, num(S.edit.stock[k]) + n - (S.edit.base[k] || 0)));
+        S.edit.base[k] = n;
+      }
+    }
+  }
+  A['sale-undo'] = async (d, el) => {
+    const v = S.adm.report?.store?.find((x) => x.id === Number(d.id));
+    if (!v || !(await TG.confirmBox(t(v.took_stock ? 'undoConfirm' : 'undoConfirmFree', L(v, 'name'), v.qty), t('undoYes'), t('cancelNo')))) return;
+    el.disabled = true;
+    try {
+      const r = await api.call('admin.store_undo', { id: v.id });
+      putProduct(r.product);
+      TG.haptic.ok();
+      toast(t(r.product ? 'undoDoneStock' : 'undoDone'));
+      reloadCatalog().catch(() => {});
+      loadReport();
+      render();
+    } catch (e) { el.disabled = false; fail(e); }
   };
   async function saveRestock() {
     if (S.saving) return;
@@ -511,7 +647,7 @@ export function installAdmin(ctx) {
         <div class="row-img">${p.photos?.[0] ? `<img src="${esc(p.photos[0])}" alt="" loading="lazy">` : ''}</div>
         <div class="row-main">
           <div class="row-title">${esc(L(p, 'name') || '—')}</div>
-          <div class="row-sub">${money(p.price)} · ${esc(catName(p.category_id))}${n ? ` · ${n} ${lang() === 'ru' ? 'шт.' : 'dona'}` : ''}</div>
+          <div class="row-sub">${money(p.price)}${p.sale_until ? ` · ⏳ ${esc(dmy(p.sale_until).slice(0, 5))}` : ''} · ${esc(catName(p.category_id))}${n ? ` · ${n} ${lang() === 'ru' ? 'шт.' : 'dona'}` : ''}</div>
         </div>
         <div class="row-end">
           ${!p.visible ? `<span class="pill">${t('hidden')}</span>` : ''}
@@ -526,7 +662,7 @@ export function installAdmin(ctx) {
     const src = p
       ? JSON.parse(JSON.stringify(p))
       : {
-          name_uz: '', name_ru: '', desc_uz: '', desc_ru: '', price: '', old_price: '',
+          name_uz: '', name_ru: '', desc_uz: '', desc_ru: '', price: '', old_price: '', sale_until: '',
           category_id: S.adm.data.categories[0]?.id ?? '', sizes: [], colors: [], photos: [],
           in_stock: true, visible: true, is_new: true, track_stock: false, stock: {},
         };
@@ -535,6 +671,7 @@ export function installAdmin(ctx) {
       colors: (src.colors || []).map((c) => ({ ...c, photos: c.photos || [] })),
       price: src.price ? String(src.price) : '',
       old_price: src.old_price ? String(src.old_price) : '',
+      sale_until: src.sale_until || '',
       sizesText: (src.sizes || []).join(', '),
       stock: Object.fromEntries(Object.entries(src.stock || {}).map(([k, v]) => [k, String(v)])),
       base: { ...(src.stock || {}) }, // what the editor loaded: the server keeps sales made meanwhile
@@ -607,8 +744,9 @@ export function installAdmin(ctx) {
           </select></label>
           ${field(`${t('price')}, ${t('cur')}`, 'edit.price', e.price, 'inputmode="numeric" placeholder="0"')}
           ${field(`${t('oldPrice')}, ${t('cur')}`, 'edit.old_price', e.old_price, 'inputmode="numeric" placeholder="—"')}
+          ${field(t('saleUntilLbl'), 'edit.sale_until', e.sale_until, `type="date" min="${deliveryClock().today}"`)}
         </div>
-        <div class="sec-f">${t('oldPriceHint')}</div>
+        <div class="sec-f">${t('oldPriceHint')} ${t('saleUntilHint')}</div>
 
         <div class="sec-h">${t('sizes')}</div>
         <div class="sec">
@@ -643,6 +781,7 @@ export function installAdmin(ctx) {
           ${toggle(t('markNew'), 'edit.is_new', e.is_new)}
         </div>
         ${r.id ? `<div class="sec" style="margin-top:24px">
+          <button class="opt-row-btn" data-act="adm-sell">${icon.store}${t('soldInStore')}</button>
           <button class="opt-row-btn" data-act="post-product">${icon.send}${t('post')}</button>
           <button class="opt-row-btn" style="color:var(--destr)" data-act="del-product">${icon.trash}${t('del')}</button>
         </div>` : ''}`;
@@ -660,6 +799,12 @@ export function installAdmin(ctx) {
     if (path === 'adm.news.text') {
       const c = document.getElementById('news-count');
       if (c) c.textContent = `${S.adm.news.text.length} / ${LIMITS.news}`;
+      return;
+    }
+    if (path === 'sell.qty' || path === 'sell.price') {
+      const p = saleProduct();
+      const box = document.getElementById('sale-prev');
+      if (p && box) box.textContent = salePreview(p);
       return;
     }
     if (path === 'adm.restockAmt') {
@@ -727,24 +872,6 @@ export function installAdmin(ctx) {
   };
   A['col-del'] = (d) => { S.edit.colors.splice(Number(d.i), 1); render(); };
 
-  function downscale(file, max = 1280, q = 0.85) {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-        const c = document.createElement('canvas');
-        c.width = Math.round(img.naturalWidth * k);
-        c.height = Math.round(img.naturalHeight * k);
-        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-        URL.revokeObjectURL(url);
-        resolve(c.toDataURL('image/jpeg', q).split(',')[1]);
-      };
-      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('image')); };
-      img.src = url;
-    });
-  }
-
   A.upload = async (input) => {
     const files = [...input.files].slice(0, Math.max(0, LIMITS.photos - S.edit.photos.length - S.edit.uploading));
     input.value = '';
@@ -754,7 +881,7 @@ export function installAdmin(ctx) {
     render();
     for (const f of files) {
       try {
-        const data = await downscale(f);
+        const data = await api.photoData(f);
         const { url } = await api.call('admin.upload', { data, type: 'image/jpeg' });
         edit.photos.push(url);
       } catch (e) {
@@ -774,11 +901,14 @@ export function installAdmin(ctx) {
       toast(t('needNamePrice'));
       return;
     }
+    const oldPrice = num(e.old_price);
+    const saleBad = !e.sale_until ? '' : oldPrice <= price ? t('saleNeedsOld') : e.sale_until < deliveryClock().today ? t('salePast') : '';
+    if (saleBad) { TG.haptic.err(); toast(saleBad); return; }
     const product = {
       id: cur().id || undefined,
       name_uz: e.name_uz, name_ru: e.name_ru, desc_uz: e.desc_uz, desc_ru: e.desc_ru,
       category_id: e.category_id ? Number(e.category_id) : null,
-      price, old_price: num(e.old_price) || null,
+      price, old_price: oldPrice || null, sale_until: e.sale_until || null,
       sizes: editSizes(e),
       colors: e.colors.map((c) => ({ ...c, hex: c.hex.toLowerCase() })),
       photos: e.photos, in_stock: !!e.in_stock, visible: !!e.visible, is_new: !!e.is_new,
@@ -945,7 +1075,7 @@ export function installAdmin(ctx) {
     const r = S.adm.report;
     if (!r) return chips + spinner();
     if (r.error) return chips + emptyBlock(icon.x, t('err'), r.error, `<button class="btn" data-act="report-period" data-v="${S.adm.period}">${t('retry')}</button>`);
-    if (!r.orders) return chips + emptyBlock(icon.chart, t('rNone'));
+    if (!r.orders && !r.store_n) return chips + emptyBlock(icon.chart, t('rNone'));
     const live = r.orders - r.canceled;
     const tile = (label, value, sub = '') => `<div class="tile"><small>${esc(label)}</small><b>${value}</b>${sub ? `<span>${sub}</span>` : ''}</div>`;
     const top = (r.top || []).map((x, i) => `<div class="row" style="cursor:default"><div class="rank">${i + 1}</div>
@@ -955,13 +1085,18 @@ export function installAdmin(ctx) {
     const reviews = (r.reviews || []).map((x) => `<button class="row" data-act="adm-order" data-id="${x.id}">
       <div class="row-main"><div class="row-title"><span class="stars">${'★'.repeat(x.rating)}<i>${'★'.repeat(5 - x.rating)}</i></span> · №${x.id} · ${esc(x.customer_name)}</div>
       ${x.rating_comment ? `<div class="row-sub">«${esc(x.rating_comment)}»</div>` : ''}</div></button>`).join('');
+    const store = (r.store || []).map((v) => `<div class="row" style="cursor:default">
+      <div class="row-main"><div class="row-title">${esc(L(v, 'name'))}</div>
+        <div class="row-sub">${esc([dateStr(v.created_at), v.color && L(v.color, 'name'), v.size, `${v.qty} × ${fmt(v.price)}`].filter(Boolean).join(' · '))}</div></div>
+      <div class="row-end"><b>${fmt(v.amount)}</b><button class="link-btn sm-undo" data-act="sale-undo" data-id="${v.id}">${t('undo')}</button></div></div>`).join('');
     const exportBtn = `<div class="sec" style="margin-top:20px"><button class="opt-row-btn" data-act="report-export"${S.adm.exporting ? ' disabled' : ''}>${icon.receipt}${S.adm.exporting ? t('exporting') : t('exportXlsx')}</button></div>
       <div class="sec-f">${t('exportHint')}</div>`;
     return `${chips}
       <div class="tiles">
         ${tile(t('rRevenue'), money(r.revenue))}
         ${tile(t('rOrders'), r.orders, r.canceled ? `${t('rCanceled')}: ${r.canceled}` : '')}
-        ${tile(t('rAvg'), money(live ? Math.round(r.revenue / live) : 0))}
+        ${r.store_n ? tile(t('rStore'), money(r.store_revenue), t('rStoreN', r.store_n)) : ''}
+        ${tile(t('rAvg'), money(live ? Math.round((r.revenue - (r.store_revenue || 0)) / live) : 0))}
         ${tile(t('rItems'), r.items)}
         ${tile(t('rPaid'), money(r.paid))}
         ${tile(t('rDelivered'), money(r.delivered))}
@@ -971,6 +1106,7 @@ export function installAdmin(ctx) {
       <div class="sec-f">${t('rHint')}</div>
       ${bySt ? `<div class="st-pills">${bySt}</div>` : ''}
       ${top ? `<div class="sec-h">${t('rTop')}</div><div class="sec">${top}</div>` : ''}
+      ${store ? `<div class="sec-h">${t('rStoreList')}</div><div class="sec">${store}</div>${r.store_n > r.store.length ? `<div class="sec-f">${t('rStoreHint')}</div>` : ''}` : ''}
       ${reviews ? `<div class="sec-h">${t('rReviews')}</div><div class="sec">${reviews}</div>` : ''}
       ${exportBtn}`;
   }

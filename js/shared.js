@@ -15,6 +15,7 @@ export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
+  receipts: 5,
 };
 export const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
@@ -129,6 +130,18 @@ export function cleanCourier(c) {
 }
 
 // ---------- products, categories, settings ----------
+// A real calendar day as YYYY-MM-DD, otherwise null.
+export function cleanDay(v) {
+  const d = String(v ?? '');
+  const ms = /^\d{4}-\d{2}-\d{2}$/.test(d) ? Date.parse(`${d}T00:00:00Z`) : NaN;
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === d ? d : null;
+}
+// The last day of a sale has passed: the regular price is back. The database does the same every few
+// minutes (shop_end_sales); this covers the time in between.
+export function endSale(p, today = deliveryClock().today) {
+  if (!p.sale_until || p.sale_until >= today) return p;
+  return { ...p, price: p.old_price > p.price ? p.old_price : p.price, old_price: null, sale_until: null };
+}
 export function cleanProduct(p) {
   const price = int(p.price);
   const old = int(p.old_price);
@@ -153,6 +166,7 @@ export function cleanProduct(p) {
     desc_ru: str(p.desc_ru, 2000),
     price,
     old_price: old > price ? old : null,
+    sale_until: old > price ? cleanDay(p.sale_until) : null, // the last day of the lower price
     sizes, colors, photos,
     in_stock: p.in_stock !== false,
     visible: p.visible !== false,
@@ -334,6 +348,8 @@ export function buildOrder(products, settings, body, clock = deliveryClock(), pr
   if (delivery === 'courier' && address.length < 3 && !location) throw new Error('address');
   if (withSlot && !slotOpen(c.date, c.slot, clock)) throw new Error('slot');
   const subtotal = lines.reduce((a, l) => a + l.price * l.qty, 0);
+  // The sum of goods the buyer saw. A sale may have ended while the mini app was open.
+  if (body.shown !== undefined && Number(body.shown) !== subtotal) throw new Error('stale');
   const code = cleanCode(c.promo);
   if (code) {
     const why = promoProblem(promo && promo.code === code ? promo : null, subtotal, clock);

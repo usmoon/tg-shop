@@ -1,7 +1,7 @@
 // Demo mode: drawn sample goods + a backend that lives in localStorage.
 import {
   cleanProduct, cleanCategory, cleanSettings, buildOrder, STATUSES, cleanCourier, variantKeys, variantQty,
-  cleanPromo, cleanCode, promoProblem, PROMO_RE, deliveryClock, LIMITS,
+  cleanPromo, cleanCode, promoProblem, PROMO_RE, deliveryClock, LIMITS, endSale,
 } from './shared.js';
 
 const CHART_TOPS = 'O‘lcham / Размер | Ko‘krak, sm / Грудь, см | Bel, sm / Талия, см | Bo‘y, sm / Рост, см\nXS | 82–86 | 66–70 | 160–168\nS | 86–90 | 70–74 | 165–172\nM | 90–96 | 74–80 | 170–178\nL | 96–102 | 80–86 | 175–183\nXL | 102–108 | 86–92 | 180–188\nXXL | 108–114 | 92–98 | 185–193';
@@ -227,7 +227,8 @@ function load() {
     db.settings.low_stock = 2;
   }
   if (db.settings && db.settings.zones === undefined) db.settings.zones = clone(DEMO_ZONES); // saved before the zones
-
+  db.sales ??= []; // sold in the shop itself
+  db.seq.sale ??= 0;
   return db;
 }
 function persist() {
@@ -236,8 +237,49 @@ function persist() {
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Sales whose last day has passed (shop_end_sales).
+function endSales(d) {
+  d.products = d.products.map((p) => { const x = endSale(p); return x === p ? p : { ...x, version: (p.version || 0) + 1 }; });
+}
+// Sold in the shop: shop_store_sale and shop_store_undo.
+function storeSale(d, b) {
+  const qty = Math.floor(Number(b.qty));
+  const price = Math.round(Number(b.price));
+  if (!(qty >= 1 && qty <= 999)) fail('bad_amount');
+  if (!(price >= 1 && price <= 1e9)) fail('bad_price');
+  const p = d.products.find((x) => x.id === Number(b.id)) || fail('not_found');
+  const dup = d.sales.find((x) => x.nonce === b.nonce);
+  if (dup) return { sale: dup, product: p };
+  const key = String(b.key ?? '|');
+  if (p.track_stock) {
+    if (!(key in p.stock)) fail('stale');
+    if (p.stock[key] < qty) fail('unavailable');
+    p.stock[key] -= qty;
+    p.version = (p.version || 0) + 1;
+  }
+  const [hex, size] = key.split('|');
+  const c = (p.colors || []).find((x) => x.hex === hex);
+  const sale = {
+    id: ++d.seq.sale, created_at: new Date().toISOString(), product_id: p.id, name_uz: p.name_uz, name_ru: p.name_ru, vkey: key,
+    color: c ? { hex: c.hex, name_uz: c.name_uz, name_ru: c.name_ru } : null, size: size || null, qty, price,
+    took_stock: !!p.track_stock, sold_by: 1, nonce: b.nonce, canceled_at: null,
+  };
+  d.sales.unshift(sale);
+  return { sale, product: p };
+}
+function undoSale(d, id) {
+  const sale = d.sales.find((x) => x.id === Number(id)) || fail('not_found');
+  if (sale.canceled_at) return { sale, product: null };
+  const p = d.products.find((x) => x.id === sale.product_id);
+  const back = !!(sale.took_stock && p?.track_stock && sale.vkey in p.stock);
+  if (back) { p.stock[sale.vkey] += sale.qty; p.version = (p.version || 0) + 1; takeWaits(d); }
+  sale.canceled_at = new Date().toISOString();
+  return { sale, product: back ? p : null };
+}
+
 export async function demoCatalog() {
   const d = load();
+  endSales(d);
   await wait(250);
   return clone({
     categories: d.categories.filter((c) => c.visible).sort((a, b) => a.sort - b.sort),
@@ -352,11 +394,18 @@ function report(d, period) {
   const os = d.orders.filter((o) => Date.parse(o.created_at) >= since);
   const live = os.filter((o) => o.status !== 'canceled');
   const sum = (xs) => xs.reduce((a, o) => a + o.total, 0);
+  const sales = (d.sales || []).filter((v) => !v.canceled_at && Date.parse(v.created_at) >= since);
+  const store_revenue = sales.reduce((a, v) => a + v.price * v.qty, 0);
   const top = {};
   for (const o of live) for (const i of o.items) {
     const x = (top[i.id] ||= { id: i.id, name_uz: i.name_uz, name_ru: i.name_ru, qty: 0, amount: 0 });
     x.qty += i.qty;
     x.amount += i.qty * i.price;
+  }
+  for (const v of sales) {
+    const x = (top[v.product_id] ||= { id: v.product_id, name_uz: v.name_uz, name_ru: v.name_ru, qty: 0, amount: 0 });
+    x.qty += v.qty;
+    x.amount += v.qty * v.price;
   }
   const by = {};
   os.forEach((o) => { by[o.status] = (by[o.status] || 0) + 1; });
@@ -366,7 +415,11 @@ function report(d, period) {
     rating_n: rated.length,
     rating_avg: rated.length ? Math.round((rated.reduce((a, o) => a + o.rating, 0) / rated.length) * 10) / 10 : null,
     reviews: rated.slice(0, 10).map((o) => ({ id: o.id, customer_name: o.customer_name, rating: o.rating, rating_comment: o.rating_comment, rated_at: o.rated_at })),
-    orders: os.length, canceled: os.length - live.length, revenue: sum(live), paid: sum(live.filter((o) => o.paid)),
+    orders: os.length, canceled: os.length - live.length, revenue: sum(live) + store_revenue,
+    paid: sum(live.filter((o) => o.paid)) + store_revenue, store_n: sales.length, store_revenue,
+    store_items: sales.reduce((a, v) => a + v.qty, 0),
+    store: sales.slice(0, 20).map(({ id, created_at, product_id, name_uz, name_ru, color, size, qty, price, took_stock }) =>
+      ({ id, created_at, product_id, name_uz, name_ru, color, size, qty, price, amount: price * qty, took_stock })),
     delivered: sum(live.filter((o) => o.status === 'done')), items: Object.values(top).reduce((a, x) => a + x.qty, 0),
     by_status: by, top: Object.values(top).sort((a, b) => b.qty - a.qty || b.amount - a.amount).slice(0, 5),
   };
@@ -374,6 +427,7 @@ function report(d, period) {
 
 export async function demoCall(action, b) {
   const d = load();
+  endSales(d);
   await wait(300);
   const me = { id: 1, first_name: 'Demo' };
   switch (action) {
@@ -396,6 +450,16 @@ export async function demoCall(action, b) {
       if (o.status === 'new') { setStatus(d, { id: o.id, status: 'canceled' }); o.canceled_by = 'buyer'; }
       persist();
       return { id: o.id, status: o.status };
+    }
+    case 'receipt': {
+      const o = orderBy(d, b.id);
+      if (o.tg_user_id !== me.id) fail('not_found');
+      if (o.status === 'canceled') fail('closed');
+      if (o.paid) fail('receipt_paid');
+      if ((o.receipt_n || 0) >= LIMITS.receipts) fail('receipt_limit');
+      Object.assign(o, { receipt: `data:image/jpeg;base64,${b.data}`, receipt_at: new Date().toISOString(), receipt_n: (o.receipt_n || 0) + 1 });
+      persist();
+      return { id: o.id, receipt_at: o.receipt_at };
     }
     case 'news':
       d.news = b.on === true;
@@ -474,7 +538,7 @@ export async function demoCall(action, b) {
     case 'admin.digest':
       throw new Error('demo_digest');
     case 'my_orders':
-      return { orders: clone(d.orders.filter((o) => o.tg_user_id === me.id)) };
+      return { orders: clone(d.orders.filter((o) => o.tg_user_id === me.id).map((o) => ({ ...o, receipt: undefined }))) };
     case 'admin.data':
       return clone({
         categories: [...d.categories].sort((a, b) => a.sort - b.sort), products: d.products, settings: d.settings,
@@ -496,7 +560,7 @@ export async function demoCall(action, b) {
       return { orders: clone(os.slice(0, 50)), more: os.length > 50, new_count: d.orders.filter((o) => o.status === 'new').length };
     }
     case 'admin.order':
-      return { order: clone(orderBy(d, b.id)) };
+      return { order: { ...clone(orderBy(d, b.id)), receipt_url: orderBy(d, b.id).receipt || null } };
     case 'admin.set_status': {
       const r = setStatus(d, b);
       persist();
@@ -527,8 +591,15 @@ export async function demoCall(action, b) {
       persist();
       return { qty: p.stock[b.key], before: p.stock[b.key] - amount, version: p.version };
     }
+    case 'admin.store_sale':
+    case 'admin.store_undo': {
+      const r = action === 'admin.store_sale' ? storeSale(d, b) : undoSale(d, b.id);
+      persist();
+      return clone(r);
+    }
     case 'admin.save_product': {
       const p = cleanProduct(b.product || {});
+      if (p.sale_until && p.sale_until < deliveryClock().today) fail('sale_date');
       const base = b.base || {};
       let row = d.products.find((x) => x.id === Number(b.product?.id));
       if (row) {

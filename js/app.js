@@ -53,6 +53,7 @@ const S = {
   bt: null, // bought together: { product id: [ids] }
   rate: {}, // rating drafts by order id: { n, text }
   canceling: null, // the order being cancelled
+  receiptBusy: null, // the order whose receipt is being sent
 };
 
 // ---------- helpers ----------
@@ -83,6 +84,8 @@ function errText(e) {
     promo_code: 'promoCodeErr', promo_value: 'promoValueErr', promo_exists: 'promoExists', export_send: 'exportFail',
     demo_export: 'demoExport', digest_send: 'digestFail', demo_digest: 'demoDigest', zone: 'needZone',
     confirmed: 'cancelLate', paid_order: 'cancelPaid',
+    receipt_paid: 'receiptPaid', receipt_limit: 'receiptLimit', image: 'badPhoto', image_size: 'badPhoto',
+    bad_price: 'needSalePrice', sale_date: 'salePast',
   };
   if (m === 'auth') return TG.inTg ? t('sessionOld') : t('openInTg');
   if (known[m]) return t(known[m]);
@@ -94,6 +97,15 @@ const prod = (id) => S.catalog?.products.find((p) => p.id === Number(id));
 const settings = () => S.catalog?.settings || {};
 const colorOf = (p, hex) => p?.colors?.find((c) => c.hex === hex);
 const discount = (p) => (p.old_price > p.price ? Math.round((1 - p.price / p.old_price) * 100) : 0);
+// Until when the lower price lasts: a sentence for the product sheet, a short mark for the card.
+const saleEnds = (p, short) => {
+  if (!discount(p) || !p.sale_until) return '';
+  const { today, tomorrow } = deliveryClock();
+  const [, m, d] = p.sale_until.split('-');
+  if (p.sale_until === today) return t(short ? 'saleTodayS' : 'saleToday');
+  if (p.sale_until === tomorrow) return t(short ? 'saleTomorrowS' : 'saleTomorrow');
+  return t(short ? 'saleUntilS' : 'saleUntil', `${d}.${m}`);
+};
 const cover = (p) => photosFor(p, colorsFor(p)[0]?.hex ?? p.colors?.[0]?.hex)[0] || p.photos?.[0] || '';
 
 // ---------- cart & favourites ----------
@@ -302,7 +314,7 @@ function card(p) {
     ? `<div class="tones">${shades.slice(0, 6).map((c) => `<i style="background:${esc(c.hex)}" title="${esc(L(c, 'name'))}"></i>`).join('')}</div>`
     : '';
   return `<article class="card${ok ? '' : ' is-out'}">
-    <div class="photo-wrap"><button class="photo" data-act="open" data-id="${p.id}" aria-label="${esc(name)}">${img}</button>${badge}${heartBtn(p.id)}</div>
+    <div class="photo-wrap"><button class="photo" data-act="open" data-id="${p.id}" aria-label="${esc(name)}">${img}</button>${badge}${saleEnds(p) ? `<span class="badge till">${saleEnds(p, true)}</span>` : ''}${heartBtn(p.id)}</div>
     <button class="title" data-act="open" data-id="${p.id}"><span>${esc(name)}</span></button>
     ${tones}
     <div class="price-row">
@@ -651,6 +663,7 @@ function sheetHTML(p, descOpen, chartOpen) {
       <h2>${esc(L(p, 'name'))}</h2>
       <div class="unit">${money(p.price)}${off ? `<s>${fmt(p.old_price)}</s>` : ''}</div>
     </div>
+    ${saleEnds(p) ? `<div class="sale-till">${icon.clock}${saleEnds(p)}</div>` : ''}
     ${ok ? '' : `<span class="p-out">${t('out')}</span>`}
     ${colors.length ? `
       <div class="legend">${t('color')} · <span>${esc(L(col, 'name'))}</span></div>
@@ -1098,6 +1111,7 @@ async function submitOrder() {
     const items = cartLines().filter((l) => l.ok).map((l) => ({ id: l.id, size: l.size, color: l.color, qty: l.qty }));
     const res = await api.call('order', {
       items,
+      shown: subtotal(), // the server refuses the order if the prices are not the ones on the screen
       lang: lang(),
       nonce,
       customer: {
@@ -1161,7 +1175,7 @@ V.done = {
       ? `<div class="paycard"><div class="muted sm">${t('payTo')} · ${money(o.total)}</div>
           <div class="pc-num">${esc(s.card_number)}</div>${s.card_owner ? `<div class="muted">${esc(s.card_owner)}</div>` : ''}
           <button class="link-btn" data-act="copy" data-v="${esc(s.card_number.replace(/\s/g, ''))}">${t('copy')}</button>
-          <p class="muted sm">${t('payHint')}</p></div>`
+          <p class="muted sm">${t('payHint')}</p>${receiptBox(o)}</div>`
       : o.payment === 'click' || o.payment === 'payme'
         ? `<div class="paycard"><div class="muted sm">${t(`pay_${o.payment}`)}</div><p class="muted sm">${t('agreeDone')}</p></div>`
         : '';
@@ -1183,6 +1197,48 @@ const dateStr = (iso) => {
   if (Number.isNaN(d.getTime())) return '';
   const two = (n) => String(n).padStart(2, '0');
   return `${two(d.getDate())}.${two(d.getMonth() + 1)} ${two(d.getHours())}:${two(d.getMinutes())}`;
+};
+
+// The photo of the payment receipt goes into the order itself, so the shop sees what it is for.
+const receiptInput = (o, label, cls) =>
+  `<label class="${cls}">${label}<input type="file" accept="image/*" class="file-in" data-receipt="${o.id}"${S.receiptBusy ? ' disabled' : ''}></label>`;
+function receiptBox(o) {
+  if (S.receiptBusy === o.id) return `<div class="rcpt"><span class="btn ghost rcpt-add busy">${t('receiptSending')}</span></div>`;
+  if (!o.receipt_at) return `<div class="rcpt">${receiptInput(o, `${icon.camera}${t('receiptAdd')}`, 'btn ghost rcpt-add')}</div>`;
+  return `<div class="rcpt on">${icon.check}<span><b>${t('receiptOn')}</b><small>${esc(dateStr(o.receipt_at))} · ${t('receiptWait')}</small></span>${receiptInput(o, t('receiptChange'), 'link-btn')}</div>`;
+}
+// Card and receipt for an order that is paid by transfer and not marked as paid yet.
+function payBox(o) {
+  if (o.paid || o.status === 'canceled' || !o.payment || o.payment === 'cash') return '';
+  const s = settings();
+  const card = o.payment === 'card' && s.card_number && !o.receipt_at
+    ? `<div class="pay-to"><span><small>${t('payTo')}</small><b>${esc(s.card_number)}</b>${s.card_owner ? `<small>${esc(s.card_owner)}</small>` : ''}</span>
+        <button class="link-btn" data-act="copy" data-v="${esc(s.card_number.replace(/\s/g, ''))}">${t('copy')}</button></div>`
+    : '';
+  return card + receiptBox(o);
+}
+A.receipt = async (input) => {
+  const id = Number(input.dataset.receipt);
+  const file = input.files[0];
+  input.value = '';
+  if (!file || S.receiptBusy) return;
+  S.receiptBusy = id;
+  render();
+  try {
+    const data = await api.photoData(file, 1600, 0.82);
+    const { receipt_at } = await api.call('receipt', { id, data });
+    const o = Array.isArray(S.myOrders) && S.myOrders.find((x) => x.id === id);
+    if (o) o.receipt_at = receipt_at;
+    if (S.lastOrder?.id === id) S.lastOrder.receipt_at = receipt_at;
+    TG.haptic.ok();
+    toast(t('receiptSent'));
+  } catch (e) {
+    TG.haptic.err();
+    toast(errText(e));
+    if (['closed', 'receipt_paid', 'not_found'].includes(e.message)) loadMyOrders();
+  }
+  S.receiptBusy = null;
+  render();
 };
 
 function orderCard(o) {
@@ -1218,6 +1274,7 @@ function orderCard(o) {
       ${rows ? `<div class="ocard-meta">${rows}</div>` : ''}
       ${courier}
       <div class="ocard-total">${o.discount ? `<small>${t('discount')} ${esc(o.promo_code || '')}: −${money(o.discount)}</small>` : ''}${money(o.total)}</div>
+      ${payBox(o)}
       ${o.status === 'new' && !o.paid ? `<button class="link-btn ocard-cancel" data-act="order-cancel" data-id="${o.id}"${S.canceling === o.id ? ' disabled' : ''}>${t(S.canceling === o.id ? 'canceling' : 'cancelMine')}</button>` : ''}
       ${rate}
     </div>`;
@@ -1353,6 +1410,7 @@ const onInput = (e) => {
     return;
   }
   if (el.dataset.upload !== undefined && e.type === 'change') { A.upload?.(el); return; }
+  if (el.dataset.receipt !== undefined) { if (e.type === 'change') A.receipt(el); return; }
   if (el.dataset.search !== undefined) { A.search?.(el); return; }
   if (el.dataset.stock !== undefined) { A.stockInput?.(el); return; }
   const path = el.dataset.bind;
@@ -1408,6 +1466,7 @@ async function boot() {
     else toast(t('noProduct'));
   }
   else if (sp === 'cart' && S.stack.length === 1) openTab('cart');
+  else if (sp === 'my' && S.stack.length === 1) openTab('profile'); // from the bot: add a receipt to an order
   api.boughtTogether().then((bt) => { S.bt = bt; if (S.sheet) renderSheet(); }).catch(() => {});
   api.call('me', { lang: lang() }).then((r) => {
     S.admin = !!r.admin;
