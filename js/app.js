@@ -725,7 +725,8 @@ function sheetHTML(p, descOpen, chartOpen) {
   const zones = zonesOf(s);
   if (zones.length) {
     const low = Math.min(...zones.map((z) => z.price));
-    facts.push(low ? t('deliveryFromFact', money(low)) : t('freeReached'));
+    const free = sameFree(zones);
+    facts.push(low ? t('deliveryFromFact', money(low)) + (free ? `. ${t('freeFromFact', money(free))}` : '') : t('freeReached'));
   } else if (s.delivery_price) facts.push(t('deliveryFact', money(s.delivery_price)) + (s.free_from ? `. ${t('freeFromFact', money(s.free_from))}` : ''));
   if (s.pickup_address) facts.push(`${t('pickupFact')}: ${esc(s.pickup_address)}`);
   return `
@@ -901,6 +902,11 @@ function addToCart(p) {
 const giftLines = () => cartLines().filter((l) => l.ok).map((l) => ({ id: l.id, qty: l.qty, color: l.color ? { hex: l.color } : null }));
 const giftNow = (sum) => (S.catalog ? giftFor(settings(), S.catalog.products, sum, giftLines()) : null);
 const giftName = (g) => [L(g, 'name'), g.color && L(g.color, 'name')].filter(Boolean).join(' · ');
+// "Free from" when it is the same in every paid zone, else 0: then the words need no zone name.
+const sameFree = (zones) => {
+  const paid = zones.filter((z) => z.price);
+  return paid.length && paid.every((z) => z.free_from === paid[0].free_from) ? paid[0].free_from : 0;
+};
 // "1,2 млн" where the whole number would not fit.
 const shortSum = (n) => (n >= 1e6 && n % 1e4 === 0 ? t('mln', String(n / 1e6).replace('.', ',')) : fmt(n));
 // What the buyer gets for a bigger order: free delivery (from ff) and the gifts, on one line. '' when there is nothing
@@ -1008,7 +1014,7 @@ V.cart = {
         ${l.ok ? `<div class="qty"><button data-act="qty" data-key="${esc(l.key)}" data-d="-1" aria-label="${l.qty > 1 ? t('less') : t('remove')}">−</button><span>${l.qty}</span><button data-act="qty" data-key="${esc(l.key)}" data-d="1" aria-label="${t('more')}"${l.qty >= Math.min(LIMITS.qty, l.left) ? ' disabled' : ''}>+</button></div>` : ''}
       </div>`;
     }).join('');
-    const where = z && zones.length > 1 ? ` <small>${esc(t('freeForZone', L(z, 'name')))}</small>` : '';
+    const where = z && zones.length > 1 && !sameFree(zones) ? ` <small>${esc(t('freeForZone', L(z, 'name')))}</small>` : '';
     const goals = goalsHTML(sub, price ? ff : 0, ff && price ? where : '');
     const gift = giftNow(sub);
     const giftRow = gift ? `<div class="cl gift"><span class="thumb">${gift.photo ? `<img src="${esc(gift.photo)}" alt="">` : icon.gift}</span>
