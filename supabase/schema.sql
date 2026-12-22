@@ -295,6 +295,18 @@ alter table public.orders add column if not exists gift jsonb;
 alter table public.promos add column if not exists batch text;
 alter table public.promos add column if not exists batch_name text not null default '';
 
+-- ---------------------------------------------------------------- v13: changing an order, what promo codes brought
+alter table public.orders add column if not exists rev integer not null default 0;     -- grows each time the shop changes the order
+alter table public.orders add column if not exists edited_at timestamptz;
+alter table public.orders add column if not exists edit_notice text;                   -- 'sent' | 'failed'
+-- What the buyer has really paid, while it differs from the total of an order changed after the payment.
+alter table public.orders add column if not exists paid_total integer;
+-- The set the code came from and its name (a blogger): a copy, so the report keeps them when the codes are deleted.
+alter table public.orders add column if not exists promo_batch text;
+alter table public.orders add column if not exists promo_name text not null default '';
+update public.orders o set promo_batch = p.batch, promo_name = p.batch_name
+  from public.promos p where p.code = o.promo_code and p.batch is not null and o.promo_batch is null;
+
 -- Is the shop waiting for the buyer's money? A card transfer can be made at once; Click and Payme are agreed
 -- with the manager, so the time starts when the shop accepts the order. Cash, a paid order, an order with a
 -- receipt to check, one already with the courier and one the shop asked to keep are left alone.
@@ -419,12 +431,14 @@ begin
     raise exception 'stale';
   end if;
   insert into public.orders (tg_user_id, tg_username, nonce, lang, customer_name, phone, delivery, address, comment, payment,
-      items, subtotal, delivery_price, total, delivery_date, delivery_slot, contact_method, location, promo_code, discount, zone, gift)
+      items, subtotal, delivery_price, total, delivery_date, delivery_slot, contact_method, location, promo_code, discount, zone, gift,
+      promo_batch, promo_name)
   values (uid, o->>'tg_username', o->>'nonce', coalesce(o->>'lang', 'uz'), o->>'customer_name', o->>'phone', o->>'delivery',
       coalesce(o->>'address', ''), coalesce(o->>'comment', ''), o->>'payment', o->'items',
       (o->>'subtotal')::int, (o->>'delivery_price')::int, (o->>'total')::int,
       nullif(o->>'delivery_date', '')::date, coalesce(o->>'delivery_slot', ''), coalesce(o->>'contact_method', 'phone'),
-      nullif(o->'location', 'null'::jsonb), nullif(o->>'promo_code', ''), disc, nullif(o->'zone', 'null'::jsonb), g)
+      nullif(o->'location', 'null'::jsonb), nullif(o->>'promo_code', ''), disc, nullif(o->'zone', 'null'::jsonb), g,
+      pr.batch, coalesce(pr.batch_name, ''))
   returning * into saved;
   return jsonb_build_object('order', to_jsonb(saved), 'stock', moved, 'duplicate', false);
 end $$;
@@ -535,7 +549,7 @@ language sql stable security definer set search_path = public as $$
     'orders', (select count(*) from o),
     'canceled', (select count(*) from o where status = 'canceled'),
     'revenue', (select coalesce(sum(total), 0) from live) + (select coalesce(sum(amount), 0) from st),
-    'paid', (select coalesce(sum(total), 0) from live where paid) + (select coalesce(sum(amount), 0) from st),
+    'paid', (select coalesce(sum(coalesce(paid_total, total)), 0) from live where paid) + (select coalesce(sum(amount), 0) from st),
     'store_n', (select count(*) from st),
     'store_items', (select coalesce(sum(qty), 0) from st),
     'store_revenue', (select coalesce(sum(amount), 0) from st),
@@ -945,3 +959,138 @@ grant execute on function public.shop_pay_waits(public.orders) to service_role;
 grant execute on function public.shop_pay_times(timestamptz, int) to service_role;
 grant execute on function public.shop_take_pay_reminder(timestamptz) to service_role;
 grant execute on function public.shop_cancel_unpaid(timestamptz) to service_role;
+
+-- ============================================================================================
+-- v13 (safe to run again): the shop changes an order, many products at once, what each promo code brought.
+-- The columns are above, before the functions that use them.
+
+-- The shop changes an order that is not finished. p has the new order as the Edge Function counted it (editOrder).
+-- p_rev: the change the shop saw last, so two people cannot undo each other's work. The pieces of the old order go
+-- back and the pieces of the new one are taken in one step: only the difference moves.
+create or replace function public.shop_edit_order(p_id bigint, p_rev int, p jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  was public.orders; o public.orders; pr public.products; it jsonb; d record; q int; moved jsonb := '[]';
+  g jsonb := nullif(p->'gift', 'null'::jsonb);
+begin
+  select * into was from public.orders where id = p_id for update;
+  if not found then raise exception 'not_found'; end if;
+  if was.status in ('done', 'canceled') then raise exception 'closed'; end if;
+  if was.rev <> p_rev then raise exception 'stale'; end if;
+  perform 1 from public.products
+   where id in (select (x->>'id')::bigint from jsonb_array_elements(was.items || (p->'items')) x)
+      or id in ((g->>'product_id')::bigint, (was.gift->>'product_id')::bigint)
+   order by id for update;
+  -- A thing that was not in the order costs what it costs now.
+  for it in select value from jsonb_array_elements(p->'items') loop
+    if not exists (select 1 from jsonb_array_elements(was.items) w where w->>'id' = it->>'id') then
+      select * into pr from public.products where id = (it->>'id')::bigint;
+      if not found or not pr.visible or pr.price <> (it->>'price')::int
+         or pr.track_stock <> coalesce((it->>'tracked')::boolean, false) then raise exception 'stale'; end if;
+      if not pr.track_stock and not pr.in_stock then raise exception 'unavailable'; end if;
+    end if;
+  end loop;
+  for d in
+    select x.id, x.key, sum(x.n)::int as n from (
+      select (i->>'id')::bigint as id, i->>'key' as key, (i->>'qty')::int as n, i->'tracked' as tracked from jsonb_array_elements(was.items) i
+      union all
+      select (i->>'id')::bigint, i->>'key', -(i->>'qty')::int, i->'tracked' from jsonb_array_elements(p->'items') i
+      union all
+      select (was.gift->>'product_id')::bigint, was.gift->>'key', 1, was.gift->'tracked' where was.gift->>'product_id' is not null
+      union all
+      select (g->>'product_id')::bigint, g->>'key', -1, g->'tracked' where g->>'product_id' is not null) x
+     where x.tracked = 'true'::jsonb
+     group by x.id, x.key having sum(x.n) <> 0 order by x.id, x.key
+  loop
+    select * into pr from public.products where id = d.id;
+    if not found then
+      if d.n < 0 then raise exception 'unavailable'; end if;
+      continue;
+    end if;
+    if not pr.track_stock then continue; end if; -- the shop stopped counting this product
+    if not pr.stock ? d.key then
+      if d.n < 0 then raise exception 'unavailable'; end if;
+      continue;
+    end if;
+    q := (pr.stock->>d.key)::int;
+    if q + d.n < 0 then raise exception 'unavailable'; end if;
+    update public.products set stock = jsonb_set(stock, array[d.key], to_jsonb(q + d.n)), version = version + 1, updated_at = now()
+     where id = d.id;
+    moved := moved || jsonb_build_object('id', d.id, 'key', d.key, 'before', q, 'after', q + d.n);
+  end loop;
+  update public.orders
+     set customer_name = p->>'customer_name', phone = p->>'phone', delivery = p->>'delivery', address = coalesce(p->>'address', ''),
+         location = nullif(p->'location', 'null'::jsonb), zone = nullif(p->'zone', 'null'::jsonb),
+         delivery_date = nullif(p->>'delivery_date', '')::date, delivery_slot = coalesce(p->>'delivery_slot', ''),
+         items = p->'items', subtotal = (p->>'subtotal')::int, discount = (p->>'discount')::int,
+         delivery_price = (p->>'delivery_price')::int, total = (p->>'total')::int, gift = g,
+         paid_total = case when was.paid then nullif(coalesce(was.paid_total, was.total), (p->>'total')::int) end,
+         rev = was.rev + 1, edited_at = now(), edit_notice = null
+   where id = p_id returning * into o;
+  return jsonb_build_object('order', to_jsonb(o), 'was', to_jsonb(was), 'stock', moved);
+end $$;
+
+-- The price after a discount, a round number (the same as salePrice in js/shared.js).
+create or replace function public.shop_sale_price(p_regular int, p_pct int) returns int language sql immutable as $$
+  select greatest(1, case when raw >= 10000 then raw / 1000 * 1000 when raw >= 1000 then raw / 100 * 100 else raw end)
+    from (select (p_regular::bigint * (100 - p_pct) / 100)::int as raw) x;
+$$;
+
+-- One action for many products: 'hide', 'show', 'delete', 'sale' (p_pct from the regular price, until p_until) or
+-- 'sale_off' (the regular price comes back). Returns the changed rows; for 'delete' the rows that are gone.
+create or replace function public.shop_bulk(p_ids bigint[], p_op text, p_pct int default null, p_until date default null) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare out jsonb;
+begin
+  if p_op = 'delete' then
+    with x as (delete from public.products where id = any (p_ids) returning *)
+    select coalesce(jsonb_agg(to_jsonb(x)), '[]'::jsonb) into out from x;
+  elsif p_op in ('hide', 'show') then
+    with x as (update public.products set visible = (p_op = 'show'), version = version + 1, updated_at = now()
+                where id = any (p_ids) and visible <> (p_op = 'show') returning *)
+    select coalesce(jsonb_agg(to_jsonb(x)), '[]'::jsonb) into out from x;
+  elsif p_op = 'sale' then
+    if p_pct is null or p_pct < 1 or p_pct > 90 then raise exception 'bad_pct'; end if;
+    with x as (update public.products
+                  set old_price = case when old_price > price then old_price else price end,
+                      price = public.shop_sale_price(case when old_price > price then old_price else price end, p_pct),
+                      sale_until = p_until, version = version + 1, updated_at = now()
+                where id = any (p_ids) and price > 0 returning *)
+    select coalesce(jsonb_agg(to_jsonb(x)), '[]'::jsonb) into out from x;
+  elsif p_op = 'sale_off' then
+    with x as (update public.products set price = old_price, old_price = null, sale_until = null, version = version + 1, updated_at = now()
+                where id = any (p_ids) and old_price > price returning *)
+    select coalesce(jsonb_agg(to_jsonb(x)), '[]'::jsonb) into out from x;
+  else
+    raise exception 'bad_op';
+  end if;
+  return out;
+end $$;
+
+-- What each promo code brought since a moment (null = all time); the codes of one set are one row. new_buyers: people
+-- whose first order was made with the code. The sums are of orders that are not cancelled.
+create or replace function public.shop_promo_report(p_since timestamptz) returns jsonb
+language sql stable security definer set search_path = public as $$
+  with o as (
+    select x.*, coalesce(x.promo_batch, x.promo_code) as k, x.status <> 'canceled' as live,
+           not exists (select 1 from public.orders e where e.tg_user_id = x.tg_user_id and e.id < x.id and e.status <> 'canceled') as first
+      from public.orders x
+     where x.promo_code is not null and x.created_at >= coalesce(p_since, '-infinity'::timestamptz)),
+  r as (
+    select k as key, max(promo_batch) as batch, max(promo_name) as name, min(promo_code) as code,
+           count(*) filter (where live) as orders, count(*) filter (where not live) as canceled,
+           count(distinct tg_user_id) filter (where live) as buyers,
+           count(distinct tg_user_id) filter (where live and first) as new_buyers,
+           coalesce(sum(total) filter (where live), 0) as revenue, coalesce(sum(discount) filter (where live), 0) as discounts
+      from o group by k order by 9 desc, 5 desc, 1 limit 300)
+  select coalesce(jsonb_agg(to_jsonb(r) order by r.revenue desc, r.orders desc, r.key), '[]'::jsonb) from r;
+$$;
+
+revoke all on function public.shop_edit_order(bigint, int, jsonb) from public, anon, authenticated;
+revoke all on function public.shop_sale_price(int, int) from public, anon, authenticated;
+revoke all on function public.shop_bulk(bigint[], text, int, date) from public, anon, authenticated;
+revoke all on function public.shop_promo_report(timestamptz) from public, anon, authenticated;
+grant execute on function public.shop_edit_order(bigint, int, jsonb) to service_role;
+grant execute on function public.shop_sale_price(int, int) to service_role;
+grant execute on function public.shop_bulk(bigint[], text, int, date) to service_role;
+grant execute on function public.shop_promo_report(timestamptz) to service_role;

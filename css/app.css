@@ -453,6 +453,7 @@ a.btn { text-decoration: none; }
 .ph-x .ic { width: 14px; height: 14px; }
 .ph-cover { position: absolute; left: 0; right: 0; bottom: 0; padding: 2px; text-align: center; font-size: 10.5px; font-weight: 700; background: var(--acc); color: var(--acc-ink); }
 .ph.add {
+  width: 78px; padding: 0; border-radius: var(--r); /* not the .add card of the cart */
   display: grid; place-content: center; justify-items: center; gap: 4px; cursor: pointer;
   border: 1.5px dashed var(--acc); background: none; color: var(--acc); font-size: 12.5px; font-weight: 500;
 }
@@ -790,3 +791,23 @@ label:focus-within:has(> .file-in:focus-visible) { outline: 2px solid var(--acc)
 .warn-in { color: var(--destr); }
 .gift-row .row-end b { color: #1a8547; }
 .worn-pick { padding: 12px 14px; }
+
+/* ---------- marking products, changing an order ---------- */
+.list-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; padding: 0 var(--pad); margin-bottom: 6px; color: var(--hint); }
+.list-bar .link-btn { min-height: 40px; }
+.list-bar + .chips { margin-bottom: 4px; }
+.row .o-check { width: 22px; height: 22px; flex: none; display: grid; place-items: center; border-radius: 50%; border: 2px solid #cfcac4; }
+.row .o-check.on { border-color: var(--acc); background: var(--acc); color: var(--acc-ink); }
+.row .o-check .ic { width: 14px; height: 14px; }
+.row.marked { background: var(--field); }
+.row-sub.wrap { white-space: normal; }
+.row-sub s, .row-end small s, .sum-row s { color: var(--hint); font-weight: 400; }
+.oe-line { display: flex; gap: 12px; padding: 12px 14px; }
+.oe-sel { display: flex; gap: 8px; margin-top: 8px; }
+.oe-s { flex: 1; min-width: 0; height: 40px; padding: 0 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); font-size: 15px; text-overflow: ellipsis; }
+.oe-s.none { border-color: var(--destr); }
+.oe-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; }
+.oe-foot .qty button { height: 38px; }
+.oe-foot .link-btn { min-height: 38px; color: var(--hint); }
+.ocard-gap { margin-top: 2px; text-align: right; font-size: 13.5px; font-weight: 600; color: var(--destr); }
+#oe-sum .sum-row span:last-child { flex: none; }

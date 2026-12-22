@@ -1,6 +1,8 @@
 // Database rules on a real PostgreSQL (PGlite, in memory). Run: deno test -A tests/
 import { PGlite } from 'npm:@electric-sql/pglite@0.3';
 import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1';
+// deno-lint-ignore-file no-explicit-any
+import { salePrice } from '../js/shared.js';
 
 const schema = await Deno.readTextFile(new URL('../supabase/schema.sql', import.meta.url));
 
@@ -750,4 +752,105 @@ Deno.test('size hint and photos on a model are saved; an older editor leaves the
   const off = (await rpc(db, 'shop_save_product', p.id, { ...p, fit: '', model_photos: [] }, p.stock)).product;
   assertEquals([off.fit, off.model_photos], ['', []]);
   await assertRejects(() => rpc(db, 'shop_save_product', p.id, { ...p, fit: 'huge' }, p.stock), Error, 'products_fit_check');
+});
+
+Deno.test('the shop changes an order: only the difference leaves the stock, the gift moves too', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 5, '#111111|L': 2 } });
+  const bag = await product(db, { name_ru: 'Сумка', price: 250000, sizes: [], colors: [], stock: { '|': 3 } });
+  const stockOf = async (id: number) => (await one(db, 'select stock from public.products where id = $1', [id])).stock;
+  const gift = { id: 'g1', from: 1, name_uz: 'x', name_ru: 'x', product_id: bag.id, color: null, key: '|', tracked: true, photo: null };
+  const { order: o } = await rpc(db, 'shop_place_order', order(1, [line(p, '#111111|M')], { gift }));
+  assertEquals([await stockOf(p.id), await stockOf(bag.id)], [{ '#111111|M': 4, '#111111|L': 2 }, { '|': 2 }]);
+  const now = (items: unknown[], extra: Record<string, unknown> = {}) => ({
+    customer_name: 'Test', phone: '+998901234567', delivery: 'courier', address: 'Chilonzor 5', location: null, zone: null,
+    delivery_date: '2026-12-25', delivery_slot: '14:00 – 20:00', items, subtotal: 100000, discount: 0, delivery_price: 0, total: 100000, gift, ...extra,
+  });
+  // M → L, the bag is bought too, the gift stays: M comes back, L and one bag go.
+  const two = [line(p, '#111111|L'), line(bag, '|')];
+  const a = await rpc(db, 'shop_edit_order', o.id, 0, now(two, { subtotal: 350000, total: 350000 }));
+  assertEquals([await stockOf(p.id), await stockOf(bag.id)], [{ '#111111|M': 5, '#111111|L': 1 }, { '|': 1 }]);
+  assertEquals([a.order.rev, a.order.total, a.order.address, a.order.delivery_date, a.order.paid_total], [1, 350000, 'Chilonzor 5', '2026-12-25', null]);
+  assertEquals(a.stock.map((m: Record<string, unknown>) => [m.key, m.before, m.after]), [['#111111|L', 2, 1], ['#111111|M', 4, 5], ['|', 2, 1]]);
+  // A screen opened before that change, more than there is, a price that is not today's.
+  await assertRejects(() => rpc(db, 'shop_edit_order', o.id, 0, now(two)), Error, 'stale');
+  await assertRejects(() => rpc(db, 'shop_edit_order', o.id, 1, now([line(p, '#111111|L', 3)])), Error, 'unavailable');
+  const hat = await product(db, { name_ru: 'Шапка', price: 90000, sizes: [], colors: [], track_stock: false, stock: {} });
+  await assertRejects(() => rpc(db, 'shop_edit_order', o.id, 1, now([line(hat, '|', 1, { price: 1 })])), Error, 'stale');
+  assertEquals([await stockOf(p.id), await stockOf(bag.id)], [{ '#111111|M': 5, '#111111|L': 1 }, { '|': 1 }]); // nothing moved
+  // Paid, then a dearer thing: what was paid is kept until it equals the total again.
+  await db.query('update public.orders set paid = true where id = $1', [o.id]);
+  const b = await rpc(db, 'shop_edit_order', o.id, 1, now([line(p, '#111111|L')], { gift: null }));
+  assertEquals([b.order.total, b.order.paid_total, b.order.gift], [100000, 350000, null]);
+  assertEquals(await stockOf(bag.id), { '|': 3 });
+  assertEquals((await rpc(db, 'shop_report', null)).paid, 350000);
+  const c = await rpc(db, 'shop_edit_order', o.id, 2, now(two, { subtotal: 350000, total: 350000, gift: null }));
+  assertEquals(c.order.paid_total, null);
+  // Cancelling returns exactly what the order has now; a closed order cannot be changed.
+  await rpc(db, 'shop_set_status', o.id, 'new', 'canceled', null);
+  assertEquals([await stockOf(p.id), await stockOf(bag.id)], [{ '#111111|M': 5, '#111111|L': 2 }, { '|': 3 }]);
+  await assertRejects(() => rpc(db, 'shop_edit_order', o.id, 3, now(two)), Error, 'closed');
+  await assertRejects(() => rpc(db, 'shop_edit_order', 9999, 0, now(two)), Error, 'not_found');
+});
+
+Deno.test('changing an order: a product that is gone or no longer counted does not stop it', async () => {
+  const db = await freshDb();
+  const p = await product(db, {});
+  const q = await product(db, { stock: { '#111111|M': 4, '#111111|L': 0 } });
+  const { order: o } = await rpc(db, 'shop_place_order', order(1, [line(p, '#111111|M'), line(q, '#111111|M')], { subtotal: 200000, total: 200000 }));
+  await db.query('delete from public.products where id = $1', [p.id]);
+  await db.query('update public.products set track_stock = false where id = $1', [q.id]);
+  const patch = { ...o, items: [line(q, '#111111|M', 2)] };
+  const r = await rpc(db, 'shop_edit_order', o.id, 0, patch);
+  assertEquals([r.order.items.length, r.stock], [1, []]);
+});
+
+Deno.test('many products at once: discount, its end, hide, show, delete', async () => {
+  const db = await freshDb();
+  const a = await product(db, { price: 289000 });
+  const b = await product(db, { price: 80000, old_price: 100000 });
+  const c = await product(db, { price: 5550 });
+  const rows = async () => (await db.query('select price, old_price, sale_until::text, visible from public.products order by id')).rows;
+  const s = await rpc(db, 'shop_bulk', `{${a.id},${b.id}}`, 'sale', 15, '2099-01-05');
+  assertEquals(s.length, 2);
+  assertEquals(await rows(), [
+    { price: 245000, old_price: 289000, sale_until: '2099-01-05', visible: true },
+    { price: 85000, old_price: 100000, sale_until: '2099-01-05', visible: true }, // from the regular price, not from 80 000
+    { price: 5550, old_price: null, sale_until: null, visible: true },
+  ]);
+  assertEquals((await rpc(db, 'shop_bulk', `{${a.id},${b.id},${c.id}}`, 'sale_off', null, null)).length, 2);
+  assertEquals((await rows()).map((x: any) => [x.price, x.old_price, x.sale_until]), [[289000, null, null], [100000, null, null], [5550, null, null]]);
+  assertEquals((await rpc(db, 'shop_bulk', `{${a.id},${c.id}}`, 'hide', null, null)).length, 2);
+  assertEquals((await rpc(db, 'shop_bulk', `{${a.id},${b.id}}`, 'show', null, null)).map((x: any) => x.id), [a.id]);
+  assertEquals((await rpc(db, 'shop_bulk', `{${a.id},${b.id}}`, 'delete', null, null)).length, 2);
+  assertEquals((await rows()).length, 1);
+  await assertRejects(() => rpc(db, 'shop_bulk', `{${c.id}}`, 'sale', 95, null), Error, 'bad_pct');
+  await assertRejects(() => rpc(db, 'shop_bulk', `{${c.id}}`, 'drop', null, null), Error, 'bad_op');
+  // The database and the mini app round a price the same way.
+  for (const [regular, pct] of [[289000, 10], [289000, 33], [10500, 5], [9999, 1], [1500, 50], [990, 7], [1, 90], [100000000, 17]]) {
+    assertEquals(await rpc(db, 'shop_sale_price', regular, pct), salePrice(regular, pct), `${regular} −${pct}%`);
+  }
+});
+
+Deno.test('what promo codes brought: a set is one row, new buyers, cancelled orders apart', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 50, '#111111|L': 50 } });
+  await promo(db, { code: 'SALE10', once_per_user: false });
+  await db.exec(`insert into public.promos (code, value, max_uses, batch, batch_name) values
+    ('NN-7K4P2M', 10, 1, 'b1', 'blogger'), ('NN-3H8R9T', 10, 1, 'b1', 'blogger')`);
+  const buy = async (uid: number, code: string | null) => (await rpc(db, 'shop_place_order',
+    order(uid, [line(p, '#111111|M')], code ? { promo_code: code, discount: 10000, total: 90000 } : {}))).order;
+  await buy(1, null);
+  await buy(1, 'SALE10'); // not a new buyer
+  const x = await buy(2, 'SALE10');
+  await buy(3, 'NN-7K4P2M');
+  await buy(4, 'NN-3H8R9T');
+  await rpc(db, 'shop_set_status', x.id, 'new', 'canceled', null);
+  await db.exec(`delete from public.promos where batch = 'b1'`); // the report keeps the name
+  const r = await rpc(db, 'shop_promo_report', null);
+  assertEquals(r, [
+    { key: 'b1', batch: 'b1', name: 'blogger', code: 'NN-3H8R9T', orders: 2, canceled: 0, buyers: 2, new_buyers: 2, revenue: 180000, discounts: 20000 },
+    { key: 'SALE10', batch: null, name: '', code: 'SALE10', orders: 1, canceled: 1, buyers: 1, new_buyers: 0, revenue: 90000, discounts: 10000 },
+  ]);
+  assertEquals(await rpc(db, 'shop_promo_report', '2099-01-01T00:00:00Z'), []);
 });

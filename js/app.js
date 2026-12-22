@@ -1475,7 +1475,9 @@ function orderCard(o) {
       <div class="ocard-lines">${items}</div>
       ${rows ? `<div class="ocard-meta">${rows}</div>` : ''}
       ${courier}
+      ${o.edited_at ? `<div class="ocard-meta"><div>✏️ ${t('editedByShop', dateStr(o.edited_at))}</div></div>` : ''}
       <div class="ocard-total">${o.discount ? `<small>${t('discount')} ${esc(o.promo_code || '')}: −${money(o.discount)}</small>` : ''}${money(o.total)}</div>
+      ${o.paid && o.paid_total != null && o.status !== 'canceled' ? `<div class="ocard-gap">${t(o.total > o.paid_total ? 'needMore' : 'willReturn', money(Math.abs(o.total - o.paid_total)))}</div>` : ''}
       ${payBox(o)}${o.status === 'canceled' && o.canceled_by === 'unpaid' ? `<div class="pay-till off">${icon.clock}<span>${t('canceledUnpaid')}</span></div>` : ''}
       ${o.status === 'new' && !o.paid ? `<button class="link-btn ocard-cancel" data-act="order-cancel" data-id="${o.id}"${S.canceling === o.id ? ' disabled' : ''}>${t(S.canceling === o.id ? 'canceling' : 'cancelMine')}</button>` : ''}
       ${rate}

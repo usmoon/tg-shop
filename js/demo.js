@@ -2,7 +2,7 @@
 import {
   cleanProduct, cleanCategory, cleanSettings, buildOrder, STATUSES, cleanCourier, variantKeys, variantQty,
   cleanPromo, cleanCode, newCodes, promoProblem, PROMO_RE, deliveryClock, LIMITS, endSale,
-  payWaits, payTimes,
+  payWaits, payTimes, editOrder, orderChanges, salePrice, regularPrice, cleanDay,
 } from './shared.js';
 
 const CHART_TOPS = 'O‘lcham / Размер | Ko‘krak, sm / Грудь, см | Bel, sm / Талия, см | Bo‘y, sm / Рост, см\nXS | 82–86 | 66–70 | 160–168\nS | 86–90 | 70–74 | 165–172\nM | 90–96 | 74–80 | 170–178\nL | 96–102 | 80–86 | 175–183\nXL | 102–108 | 86–92 | 180–188\nXXL | 108–114 | 92–98 | 185–193';
@@ -252,6 +252,7 @@ function load() {
   db.products.forEach((p) => { p.fit ??= ''; p.model_photos ??= []; });
   db.sales ??= []; // sold in the shop itself
   db.seq.sale ??= 0;
+  db.orders.forEach((o) => { o.rev ??= 0; }); // saved before the shop could change an order
   return db;
 }
 function persist() {
@@ -379,6 +380,7 @@ function placeOrder(d, o, me) {
     id: ++d.seq.order, created_at: new Date().toISOString(), tg_user_id: me.id, tg_username: 'demo', ...o,
     paid: false, paid_at: null, courier: null, admin_notice: 'sent', status_notice: 'sent', payment_notice: null, stock_returned: false,
     rating: null, rating_comment: '', rated_at: null, pay_hold: false,
+    rev: 0, edited_at: null, edit_notice: null, paid_total: null, promo_batch: pr?.batch || null, promo_name: pr?.batch_name || '',
   };
   payClock(d, order, false);
   d.orders.unshift(order);
@@ -408,6 +410,67 @@ function setStatus(d, b) {
     takeWaits(d);
   }
   return { order: o, changed: true };
+}
+
+// shop_edit_order: only the difference between the old and the new order moves in the stock.
+function changeOrder(d, b) {
+  const o = orderBy(d, b.id);
+  if (o.status === 'done' || o.status === 'canceled') fail('closed');
+  if (o.rev !== Number(b.rev)) fail('stale');
+  const next = editOrder(o, d.products, d.settings, b, (d.promos || []).find((x) => x.code === o.promo_code) || null);
+  if (next.total !== Number(b.total)) fail('stale');
+  if (!orderChanges(o, next).length) return { order: o, changed: false };
+  const moves = new Map();
+  const put = (id, key, n) => moves.set(`${id}/${key}`, { id, key, n: (moves.get(`${id}/${key}`)?.n || 0) + n });
+  for (const [x, k] of [[o, 1], [next, -1]]) {
+    for (const i of x.items) if (i.tracked) put(i.id, i.key, k * i.qty);
+    if (x.gift?.tracked) put(x.gift.product_id, x.gift.key, k);
+  }
+  const todo = [...moves.values()].map((m) => ({ ...m, p: d.products.find((x) => x.id === m.id) })).filter((m) => m.n && m.p?.track_stock && m.key in m.p.stock);
+  if (todo.some((m) => m.p.stock[m.key] + m.n < 0)) fail('unavailable');
+  todo.forEach((m) => { m.p.stock[m.key] += m.n; m.p.version = (m.p.version || 0) + 1; });
+  const was = o.paid ? o.paid_total ?? o.total : null;
+  Object.assign(o, next, { rev: o.rev + 1, edited_at: new Date().toISOString(), edit_notice: 'sent', paid_total: was === next.total ? null : was });
+  takeWaits(d);
+  return { order: o, changed: true };
+}
+// shop_bulk: one action for the marked products.
+function bulk(d, b) {
+  const ids = [...new Set((b.ids || []).map(Number))].filter((n) => n > 0);
+  if (!ids.length || ids.length > LIMITS.bulk) fail('bad_op');
+  const rows = d.products.filter((p) => ids.includes(p.id));
+  if (b.op === 'delete') {
+    d.products = d.products.filter((p) => !ids.includes(p.id));
+    return { deleted: rows.map((p) => p.id) };
+  }
+  const change = (list, patch) => list.map((p) => Object.assign(p, patch(p), { version: (p.version || 0) + 1 }));
+  if (b.op === 'hide' || b.op === 'show') return { products: change(rows.filter((p) => p.visible !== (b.op === 'show')), () => ({ visible: b.op === 'show' })) };
+  if (b.op === 'sale') {
+    const pct = Math.round(Number(b.pct)) || 0;
+    const until = cleanDay(b.until);
+    if (until && until < deliveryClock().today) fail('sale_date');
+    if (pct < 1 || pct > 90) fail('bad_pct');
+    return { products: change(rows.filter((p) => p.price > 0), (p) => ({ old_price: regularPrice(p), price: salePrice(regularPrice(p), pct), sale_until: until })) };
+  }
+  if (b.op === 'sale_off') return { products: change(rows.filter((p) => p.old_price > p.price), (p) => ({ price: p.old_price, old_price: null, sale_until: null })) };
+  return fail('bad_op');
+}
+// shop_promo_report: what each code (or a set of codes) brought.
+function promoReport(d, since = 0) {
+  const rows = {};
+  for (const o of d.orders) {
+    if (!o.promo_code || Date.parse(o.created_at) < since) continue;
+    const key = o.promo_batch || o.promo_code;
+    const r = (rows[key] ||= { key, batch: o.promo_batch || null, name: o.promo_name || '', code: o.promo_code, orders: 0, canceled: 0, buyers: 0, new_buyers: 0, revenue: 0, discounts: 0, who: new Set(), fresh: new Set() });
+    if (o.status === 'canceled') { r.canceled++; continue; }
+    r.orders++;
+    r.revenue += o.total;
+    r.discounts += o.discount || 0;
+    r.who.add(o.tg_user_id);
+    if (!d.orders.some((x) => x.tg_user_id === o.tg_user_id && x.id < o.id && x.status !== 'canceled')) r.fresh.add(o.tg_user_id);
+  }
+  return Object.values(rows).map(({ who, fresh, ...r }) => ({ ...r, buyers: who.size, new_buyers: fresh.size }))
+    .sort((a, b) => b.revenue - a.revenue || b.orders - a.orders);
 }
 
 // Back-in-stock requests whose variant can be bought again are "sent" (dropped) in the demo.
@@ -450,10 +513,13 @@ function viewStats(d, period) {
   };
 }
 
-function report(d, period) {
+function periodSince(period) {
   const day = 86400000;
   const midnight = Date.parse(`${new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10)}T00:00:00+05:00`);
-  const since = period === 'today' ? midnight : period === '7d' ? midnight - 6 * day : period === '30d' ? midnight - 29 * day : 0;
+  return period === 'today' ? midnight : period === '7d' ? midnight - 6 * day : period === '30d' ? midnight - 29 * day : 0;
+}
+function report(d, period) {
+  const since = periodSince(period);
   const os = d.orders.filter((o) => Date.parse(o.created_at) >= since);
   const live = os.filter((o) => o.status !== 'canceled');
   const sum = (xs) => xs.reduce((a, o) => a + o.total, 0);
@@ -479,7 +545,7 @@ function report(d, period) {
     rating_avg: rated.length ? Math.round((rated.reduce((a, o) => a + o.rating, 0) / rated.length) * 10) / 10 : null,
     reviews: rated.slice(0, 10).map((o) => ({ id: o.id, customer_name: o.customer_name, rating: o.rating, rating_comment: o.rating_comment, rated_at: o.rated_at })),
     orders: os.length, canceled: os.length - live.length, revenue: sum(live) + store_revenue,
-    paid: sum(live.filter((o) => o.paid)) + store_revenue, store_n: sales.length, store_revenue,
+    paid: live.filter((o) => o.paid).reduce((a, o) => a + (o.paid_total ?? o.total), 0) + store_revenue, store_n: sales.length, store_revenue,
     store_items: sales.reduce((a, v) => a + v.qty, 0),
     store: sales.slice(0, 20).map(({ id, created_at, product_id, name_uz, name_ru, color, size, qty, price, took_stock }) =>
       ({ id, created_at, product_id, name_uz, name_ru, color, size, qty, price, amount: price * qty, took_stock })),
@@ -564,7 +630,7 @@ export async function demoCall(action, b) {
     case 'admin.marketing':
       return clone({
         promos: d.promos, broadcasts: d.broadcasts.slice(0, 10), subscribers: d.news ? 1 : 0, waits: d.waits.length,
-        carts: 0,
+        carts: 0, promo_stats: promoReport(d),
       });
     case 'admin.save_promo': {
       const pr = cleanPromo(b.promo || {});
@@ -643,7 +709,10 @@ export async function demoCall(action, b) {
       return { orders: clone(os.slice(0, 50)), more: os.length > 50, new_count: d.orders.filter((o) => o.status === 'new').length };
     }
     case 'admin.order':
-      return { order: { ...clone(orderBy(d, b.id)), receipt_url: orderBy(d, b.id).receipt || null } };
+      return {
+        order: { ...clone(orderBy(d, b.id)), receipt_url: orderBy(d, b.id).receipt || null },
+        promo: clone((d.promos || []).find((x) => x.code === orderBy(d, b.id).promo_code) || null),
+      };
     case 'admin.set_status': {
       const r = setStatus(d, b);
       persist();
@@ -654,10 +723,28 @@ export async function demoCall(action, b) {
       const paid = b.paid === true;
       if (o.paid === paid || (paid && o.status === 'canceled')) fail('stale');
       const waited = payWaits(o);
-      Object.assign(o, { paid, paid_at: paid ? new Date().toISOString() : null, payment_notice: paid ? 'sent' : null });
+      Object.assign(o, { paid, paid_at: paid ? new Date().toISOString() : null, payment_notice: paid ? 'sent' : null, paid_total: null });
       payClock(d, o, waited);
       persist();
       return { order: clone(o) };
+    }
+    case 'admin.edit_order': {
+      const r = changeOrder(d, b);
+      persist();
+      return clone(r);
+    }
+    case 'admin.settle': {
+      const o = orderBy(d, b.id);
+      if (!o.paid || o.paid_total == null || o.total !== Number(b.total)) fail('stale');
+      o.paid_total = null;
+      persist();
+      return { order: clone(o) };
+    }
+    case 'admin.bulk_products': {
+      const r = bulk(d, b);
+      takeWaits(d);
+      persist();
+      return clone(r);
     }
     case 'admin.pay_hold': {
       const o = orderBy(d, b.id);
@@ -671,7 +758,7 @@ export async function demoCall(action, b) {
     }
     case 'admin.retry_notice': {
       const o = orderBy(d, b.id);
-      o[b.kind === 'admin' ? 'admin_notice' : b.kind === 'payment' ? 'payment_notice' : 'status_notice'] = 'sent';
+      o[b.kind === 'admin' ? 'admin_notice' : b.kind === 'payment' ? 'payment_notice' : b.kind === 'edit' ? 'edit_notice' : 'status_notice'] = 'sent';
       persist();
       return { notice: 'sent' };
     }
@@ -724,7 +811,7 @@ export async function demoCall(action, b) {
       persist();
       return { ok: true };
     case 'admin.report':
-      return { report: report(d, b.period), views: viewStats(d, b.period) };
+      return { report: report(d, b.period), views: viewStats(d, b.period), promos: promoReport(d, periodSince(b.period)) };
     case 'admin.delete_product':
       d.products = d.products.filter((x) => x.id !== Number(b.id));
       persist();

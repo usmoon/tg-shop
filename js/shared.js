@@ -15,7 +15,7 @@ export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
-  receipts: 5, gifts: 5, promoBatch: 100, promos: 900,
+  receipts: 5, gifts: 5, promoBatch: 100, promos: 900, bulk: 300,
 };
 export const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
@@ -468,9 +468,128 @@ export function buildOrder(products, settings, body, clock = deliveryClock(), pr
     contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
     items: lines, subtotal, delivery_price, total: subtotal - discount + delivery_price, status: 'new',
     promo_code: code || null, discount, gift,
-    zone: zone ? { id: zone.id, name_uz: zone.name_uz, name_ru: zone.name_ru, slots: zone.slots, days_min: zone.days_min, days_max: zone.days_max } : null,
+    zone: zoneCopy(zone),
   };
 }
+// What an order keeps about its delivery zone.
+const zoneCopy = (z) => (z ? { id: z.id, name_uz: z.name_uz, name_ru: z.name_ru, slots: z.slots, days_min: z.days_min, days_max: z.days_max } : null);
+
+// ---------- changing an order that is already placed ----------
+// The goods as they would be without this order: its own pieces and its gift are back on the shelf.
+export function withoutOrder(products, o) {
+  const back = new Map();
+  const put = (id, key, qty) => back.set(`${id}/${key}`, (back.get(`${id}/${key}`) || 0) + qty);
+  for (const i of o.items) if (i.tracked) put(i.id, i.key, i.qty);
+  if (o.gift?.tracked) put(o.gift.product_id, o.gift.key, 1);
+  return products.map((p) => {
+    if (!p.track_stock) return p;
+    const stock = { ...p.stock };
+    let hit = false;
+    for (const k of Object.keys(stock)) {
+      const n = back.get(`${p.id}/${k}`);
+      if (n) { stock[k] = (Number(stock[k]) || 0) + n; hit = true; }
+    }
+    return hit ? { ...p, stock } : p;
+  });
+}
+// The shop changes an order on the buyer's word: another size, one thing more or less, another address.
+// Things of a product that is already in the order keep the price of the order, new ones cost what they cost today.
+// The promo code, the delivery and the gift are counted again only when the sum (or the place) has changed, so a new
+// size alone changes no money. body: { items: [{id, size, color, qty}], customer: {name, phone, delivery, zone,
+// address, date, slot, location: false to drop the point on the map} }. promo: the row of the order's code or null.
+export function editOrder(o, products, settings, body, promo = null, clock = deliveryClock()) {
+  const shelf = withoutOrder(products, o);
+  const wanted = new Map();
+  for (const it of Array.isArray(body.items) ? body.items : []) {
+    const id = Number(it.id);
+    const key = vkey(it.color, it.size);
+    const qty = Math.floor(Number(it.qty));
+    if (!(qty >= 1)) throw new Error('limit');
+    const w = wanted.get(`${id}/${key}`);
+    if (w) w.qty += qty; else wanted.set(`${id}/${key}`, { id, key, size: it.size || null, color: it.color || null, qty });
+  }
+  if (!wanted.size) throw new Error('empty');
+  if (wanted.size > LIMITS.lines) throw new Error('limit');
+  const items = [...wanted.values()].map((w) => {
+    if (w.qty > LIMITS.qty) throw new Error('limit');
+    const mine = o.items.filter((i) => Number(i.id) === w.id);
+    const same = mine.find((i) => i.key === w.key);
+    if (same && w.qty <= same.qty) return { ...same, qty: w.qty }; // also when the product is hidden or deleted by now
+    const p = shelf.find((x) => x.id === w.id);
+    if (!p || (!mine.length && !p.visible)) throw new Error('unavailable');
+    if (p.sizes?.length ? !p.sizes.includes(w.size) : w.size) throw new Error('unavailable');
+    const color = p.colors?.length ? p.colors.find((c) => c.hex === w.color) : null;
+    if (p.colors?.length ? !color : w.color) throw new Error('unavailable');
+    if (variantQty({ ...p, visible: true }, w.color, w.size) < w.qty) throw new Error('unavailable');
+    return {
+      id: p.id, name_uz: p.name_uz, name_ru: p.name_ru, size: w.size,
+      color: color ? { hex: color.hex, name_uz: color.name_uz, name_ru: color.name_ru } : null,
+      qty: w.qty, price: mine[0]?.price ?? p.price, photo: photosFor(p, w.color)[0] || null, key: w.key, tracked: !!p.track_stock,
+    };
+  });
+  const c = body.customer || {};
+  const customer_name = str(c.name, 80);
+  const phone = normalizePhone(c.phone);
+  if (!customer_name) throw new Error('name');
+  if (!phone) throw new Error('phone');
+  const delivery = c.delivery === 'pickup' && (settings.pickup_address || o.delivery === 'pickup') ? 'pickup' : 'courier';
+  const old = o.delivery === 'courier' ? o.zone || null : null; // the order's own copy: the zone may be gone by now
+  let zone = null;
+  if (delivery === 'courier') {
+    const found = zonesOf(settings).find((z) => z.id === c.zone);
+    if (old && old.id === c.zone) zone = old;
+    else if (found) zone = zoneCopy(found);
+    else if (zonesOf(settings).length && (c.zone || old || o.delivery !== 'courier')) throw new Error('zone');
+  }
+  const address = delivery === 'courier' ? str(c.address, 300) : '';
+  const location = delivery === 'courier' && c.location !== false ? o.location || null : null;
+  if (delivery === 'courier' && address.length < 3 && !location) throw new Error('address');
+  const withSlot = needsSlot(delivery, zone);
+  const sameTime = !!o.delivery_date && c.date === o.delivery_date && c.slot === o.delivery_slot; // it may have passed
+  if (withSlot && !sameTime && !slotOpen(c.date, c.slot, clock)) throw new Error('slot');
+
+  const subtotal = items.reduce((a, l) => a + l.price * l.qty, 0);
+  let discount = 0;
+  if (o.promo_code && subtotal === o.subtotal) discount = o.discount;
+  else if (o.promo_code && promo) discount = subtotal < (Number(promo.min_total) || 0) ? 0 : promoDiscount(promo, subtotal);
+  else if (o.promo_code) discount = Math.min(o.discount, Math.floor((o.discount * subtotal) / o.subtotal)); // the code is deleted
+  const sum = subtotal - discount;
+  const sameSum = sum === o.subtotal - o.discount;
+  const samePlace = delivery === o.delivery && (zone?.id || null) === (old?.id || null);
+  const priced = zone ? zonesOf(settings).some((z) => z.id === zone.id) : !zonesOf(settings).length;
+  const delivery_price = delivery === 'pickup' ? 0
+    : samePlace && (sameSum || !priced) ? o.delivery_price : deliveryCost(settings, delivery, sum, zone?.id);
+  let gift = o.gift || null;
+  if (!sameSum) {
+    const g = giftFor(settings, shelf, sum, items);
+    if (!g || g.id !== gift?.id) gift = g; // the same level: the gift that was promised stays
+  }
+  return {
+    customer_name, phone, delivery, address, location, zone,
+    delivery_date: withSlot ? c.date : null, delivery_slot: withSlot ? c.slot : '',
+    items, subtotal, discount, delivery_price, total: sum + delivery_price, gift,
+  };
+}
+// What is different after a change: [] when nothing is, so nobody gets a message about it.
+export function orderChanges(o, n) {
+  const lines = (x) => x.items.map((i) => `${i.id}/${i.key}×${i.qty}`).sort().join();
+  const out = [];
+  if (lines(o) !== lines(n)) out.push('items');
+  if (o.customer_name !== n.customer_name || o.phone !== n.phone) out.push('contact');
+  if (o.delivery !== n.delivery || (o.zone?.id || '') !== (n.zone?.id || '') || (o.address || '') !== n.address || !o.location !== !n.location) out.push('place');
+  if ((o.delivery_date || '') !== (n.delivery_date || '') || (o.delivery_slot || '') !== n.delivery_slot) out.push('time');
+  return out;
+}
+
+// ---------- a discount for many products at once ----------
+// The price after the discount, a round number: whole thousands from 10 000, whole hundreds from 1 000.
+// The same as shop_sale_price in supabase/schema.sql. The discount is always counted from the regular price.
+export function salePrice(regular, pct) {
+  const raw = Math.floor((regular * (100 - pct)) / 100);
+  const step = raw >= 10000 ? 1000 : raw >= 1000 ? 100 : 1;
+  return Math.max(1, Math.floor(raw / step) * step);
+}
+export const regularPrice = (p) => (p.old_price > p.price ? p.old_price : p.price);
 
 // ---------- the cart kept on the server for reminders ----------
 export function cleanCart(items) {

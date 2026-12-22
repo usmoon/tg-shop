@@ -16,9 +16,10 @@
 //   WEBAPP_URL          https address of the mini app (GitHub Pages)
 //   APP_LINK            optional, e.g. https://t.me/MyShopBot/shop — default https://t.me/<bot> (Main Mini App)
 // "Verify JWT" must be OFF for this function (Telegram does not send a JWT).
-// The database needs supabase/schema.sql (v12): stock, order functions, staff, promo codes, buyers, news,
+// The database needs supabase/schema.sql (v13): stock, order functions, staff, promo codes, buyers, news,
 // favourites for lower prices, the morning summary, delivery zones, cancelling by the buyer, product views,
-// sales in the shop itself, payment receipts, sales with an end, the time to pay, gifts, sets of one-time promo codes.
+// sales in the shop itself, payment receipts, sales with an end, the time to pay, gifts, sets of one-time promo codes,
+// changing an order, one action for many products, what each promo code brought.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
@@ -103,6 +104,15 @@ const TX = {
     },
     buyerCanceled: (id: number) => `❌ Siz №${id} buyurtmani bekor qildingiz. Fikringiz o‘zgarsa, do‘konda yangisini rasmiylashtiring.`,
     teamCanceled: (id: number) => `❌ <b>Xaridor №${id} buyurtmani bekor qildi</b>`,
+    buyerEdited: (id: number) => `✏️ <b>№${id} buyurtmangiz o‘zgartirildi</b>`,
+    editedHint: 'Biror narsa noto‘g‘ri bo‘lsa, shu yerga yozing.',
+    teamEdited: (id: number) => `✏️ <b>№${id} buyurtma o‘zgartirildi</b>`,
+    phone: 'Telefon', address: 'Manzil',
+    paidWas: 'To‘langan',
+    toPay: (sum: string) => `Qo‘shimcha to‘lov: <b>${sum}</b> — menejer qanday to‘lashni yozadi.`,
+    toReturn: (sum: string) => `Qaytariladi: <b>${sum}</b> — menejer siz bilan bog‘lanadi.`,
+    teamToPay: (paid: string, sum: string) => `⚠️ To‘langan: ${paid}, yana olish kerak: ${sum}`,
+    teamToReturn: (paid: string, sum: string) => `⚠️ To‘langan: ${paid}, qaytarish kerak: ${sum}`,
     byBuyer: 'xaridor tomonidan',
     unpaidInTime: 'vaqtida to‘lanmagan',
     payTill: (d: string) => `⏳ To‘lovni ${d} gacha kutamiz, keyin bot o‘zi bekor qiladi`,
@@ -214,6 +224,15 @@ const TX = {
     },
     buyerCanceled: (id: number) => `❌ Вы отменили заказ №${id}. Если передумаете, оформите новый в магазине.`,
     teamCanceled: (id: number) => `❌ <b>Покупатель отменил заказ №${id}</b>`,
+    buyerEdited: (id: number) => `✏️ <b>Ваш заказ №${id} изменён</b>`,
+    editedHint: 'Если что-то не так, напишите сюда.',
+    teamEdited: (id: number) => `✏️ <b>Заказ №${id} изменён</b>`,
+    phone: 'Телефон', address: 'Адрес',
+    paidWas: 'Оплачено',
+    toPay: (sum: string) => `Нужно доплатить: <b>${sum}</b> — менеджер напишет, как это сделать.`,
+    toReturn: (sum: string) => `Вернём: <b>${sum}</b> — менеджер свяжется с вами.`,
+    teamToPay: (paid: string, sum: string) => `⚠️ Оплачено: ${paid}, ещё взять: ${sum}`,
+    teamToReturn: (paid: string, sum: string) => `⚠️ Оплачено: ${paid}, вернуть: ${sum}`,
     byBuyer: 'покупателем',
     unpaidInTime: 'не оплачен в срок',
     payTill: (d: string) => `⏳ Ждём оплату до ${d}, потом бот отменит заказ сам`,
@@ -296,7 +315,7 @@ export const PAYMENTS = ['cash', 'card', 'click', 'payme'];
 export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
-  receipts: 5, gifts: 5, promoBatch: 100, promos: 900,
+  receipts: 5, gifts: 5, promoBatch: 100, promos: 900, bulk: 300,
 };
 const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
@@ -657,8 +676,112 @@ export function buildOrder(products: Row[], settings: Row, body: Row, clock = de
     contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
     items: lines, subtotal, delivery_price, total: subtotal - discount + delivery_price, status: 'new',
     promo_code: code || null, discount, gift,
-    zone: zone ? { id: zone.id, name_uz: zone.name_uz, name_ru: zone.name_ru, slots: zone.slots, days_min: zone.days_min, days_max: zone.days_max } : null,
+    zone: zoneCopy(zone),
   };
+}
+const zoneCopy = (z: Row | null | undefined) =>
+  (z ? { id: z.id, name_uz: z.name_uz, name_ru: z.name_ru, slots: z.slots, days_min: z.days_min, days_max: z.days_max } : null);
+
+// The goods without this order: its own pieces and its gift are back on the shelf (see js/shared.js).
+export function withoutOrder(products: Row[], o: Row): Row[] {
+  const back = new Map<string, number>();
+  const put = (id: number, key: string, qty: number) => back.set(`${id}/${key}`, (back.get(`${id}/${key}`) || 0) + qty);
+  for (const i of o.items) if (i.tracked) put(i.id, i.key, i.qty);
+  if (o.gift?.tracked) put(o.gift.product_id, o.gift.key, 1);
+  return products.map((p) => {
+    if (!p.track_stock) return p;
+    const stock: Row = { ...p.stock };
+    let hit = false;
+    for (const k of Object.keys(stock)) {
+      const n = back.get(`${p.id}/${k}`);
+      if (n) { stock[k] = (Number(stock[k]) || 0) + n; hit = true; }
+    }
+    return hit ? { ...p, stock } : p;
+  });
+}
+// The shop changes a placed order (the rules are told in js/shared.js): things of a product that is already in the
+// order keep its price, and the promo code, the delivery and the gift are counted again only when the sum changes.
+export function editOrder(o: Row, products: Row[], settings: Row, body: Row, promo: Row | null = null, clock = deliveryClock()) {
+  const shelf = withoutOrder(products, o);
+  const wanted = new Map<string, Row>();
+  for (const it of (Array.isArray(body.items) ? body.items : []) as Row[]) {
+    const id = Number(it.id);
+    const key = vkey(it.color, it.size);
+    const qty = Math.floor(Number(it.qty));
+    if (!(qty >= 1)) throw new Fail('limit');
+    const w = wanted.get(`${id}/${key}`);
+    if (w) w.qty += qty; else wanted.set(`${id}/${key}`, { id, key, size: it.size || null, color: it.color || null, qty });
+  }
+  if (!wanted.size) throw new Fail('empty');
+  if (wanted.size > LIMITS.lines) throw new Fail('limit');
+  const items = [...wanted.values()].map((w): Row => {
+    if (w.qty > LIMITS.qty) throw new Fail('limit');
+    const mine = (o.items as Row[]).filter((i) => Number(i.id) === w.id);
+    const same = mine.find((i) => i.key === w.key);
+    if (same && w.qty <= same.qty) return { ...same, qty: w.qty };
+    const p = shelf.find((x) => x.id === w.id);
+    if (!p || (!mine.length && !p.visible)) throw new Fail('unavailable');
+    if (p.sizes?.length ? !p.sizes.includes(w.size) : w.size) throw new Fail('unavailable');
+    const color = p.colors?.length ? p.colors.find((c: Row) => c.hex === w.color) : null;
+    if (p.colors?.length ? !color : w.color) throw new Fail('unavailable');
+    if (variantQty({ ...p, visible: true }, w.color, w.size) < w.qty) throw new Fail('unavailable');
+    return {
+      id: p.id, name_uz: p.name_uz, name_ru: p.name_ru, size: w.size,
+      color: color ? { hex: color.hex, name_uz: color.name_uz, name_ru: color.name_ru } : null,
+      qty: w.qty, price: mine[0]?.price ?? p.price, photo: photosFor(p, w.color)[0] || null, key: w.key, tracked: !!p.track_stock,
+    };
+  });
+  const c = body.customer || {};
+  const customer_name = str(c.name, 80);
+  const phone = normalizePhone(c.phone);
+  if (!customer_name) throw new Fail('name');
+  if (!phone) throw new Fail('phone');
+  const delivery = c.delivery === 'pickup' && (settings.pickup_address || o.delivery === 'pickup') ? 'pickup' : 'courier';
+  const old: Row | null = o.delivery === 'courier' ? o.zone || null : null;
+  let zone: Row | null = null;
+  if (delivery === 'courier') {
+    const found = zonesOf(settings).find((z) => z.id === c.zone);
+    if (old && old.id === c.zone) zone = old;
+    else if (found) zone = zoneCopy(found);
+    else if (zonesOf(settings).length && (c.zone || old || o.delivery !== 'courier')) throw new Fail('zone');
+  }
+  const address = delivery === 'courier' ? str(c.address, 300) : '';
+  const location = delivery === 'courier' && c.location !== false ? o.location || null : null;
+  if (delivery === 'courier' && address.length < 3 && !location) throw new Fail('address');
+  const withSlot = needsSlot(delivery, zone);
+  const sameTime = !!o.delivery_date && c.date === o.delivery_date && c.slot === o.delivery_slot;
+  if (withSlot && !sameTime && !slotOpen(c.date, c.slot, clock)) throw new Fail('slot');
+
+  const subtotal = items.reduce((a, l) => a + l.price * l.qty, 0);
+  let discount = 0;
+  if (o.promo_code && subtotal === o.subtotal) discount = o.discount;
+  else if (o.promo_code && promo) discount = subtotal < (Number(promo.min_total) || 0) ? 0 : promoDiscount(promo, subtotal);
+  else if (o.promo_code) discount = Math.min(o.discount, Math.floor((o.discount * subtotal) / o.subtotal));
+  const sum = subtotal - discount;
+  const sameSum = sum === o.subtotal - o.discount;
+  const samePlace = delivery === o.delivery && (zone?.id || null) === (old?.id || null);
+  const priced = zone ? zonesOf(settings).some((z) => z.id === zone!.id) : !zonesOf(settings).length;
+  const delivery_price = delivery === 'pickup' ? 0
+    : samePlace && (sameSum || !priced) ? o.delivery_price : deliveryCost(settings, delivery, sum, zone?.id);
+  let gift: Row | null = o.gift || null;
+  if (!sameSum) {
+    const g = giftFor(settings, shelf, sum, items);
+    if (!g || g.id !== gift?.id) gift = g;
+  }
+  return {
+    customer_name, phone, delivery, address, location, zone,
+    delivery_date: withSlot ? c.date : null, delivery_slot: withSlot ? c.slot : '',
+    items, subtotal, discount, delivery_price, total: sum + delivery_price, gift,
+  };
+}
+export function orderChanges(o: Row, n: Row) {
+  const lines = (x: Row) => (x.items as Row[]).map((i) => `${i.id}/${i.key}×${i.qty}`).sort().join();
+  const out: string[] = [];
+  if (lines(o) !== lines(n)) out.push('items');
+  if (o.customer_name !== n.customer_name || o.phone !== n.phone) out.push('contact');
+  if (o.delivery !== n.delivery || (o.zone?.id || '') !== (n.zone?.id || '') || (o.address || '') !== n.address || !o.location !== !n.location) out.push('place');
+  if ((o.delivery_date || '') !== (n.delivery_date || '') || (o.delivery_slot || '') !== n.delivery_slot) out.push('time');
+  return out;
 }
 
 // ---------------------------------------------------------------- crypto
@@ -797,7 +920,7 @@ async function teamTargets(s: Row): Promise<(number | string)[]> {
 
 // Database functions raise short codes (unavailable, stale, closed…) — pass them to the mini app.
 const DB_CODES = ['unavailable', 'stale', 'too_many_open', 'closed', 'bad_status', 'not_found', 'bad_amount', 'promo', 'promo_used', 'promo_min', 'confirmed', 'paid_order',
-  'bad_price', 'receipt_paid', 'receipt_limit'];
+  'bad_price', 'receipt_paid', 'receipt_limit', 'bad_pct', 'bad_op'];
 async function rpc(fn: string, args: Row): Promise<Row> {
   const { data, error } = await db.rpc(fn, args);
   if (error) {
@@ -845,6 +968,13 @@ export const shortTime = (iso: string) => {
 };
 const mapLink = (p: Row) => `https://maps.google.com/?q=${p.lat},${p.lon}`;
 
+// The order was changed after the payment: what is left to take or to give back. '' when nothing is.
+const paidGap = (o: Row, l: Lang) => {
+  if (!o.paid || o.paid_total == null || o.paid_total === o.total || o.status === 'canceled') return '';
+  const T = tx(l);
+  return o.total > o.paid_total ? T.teamToPay(fmt(o.paid_total), fmt(o.total - o.paid_total)) : T.teamToReturn(fmt(o.paid_total), fmt(o.paid_total - o.total));
+};
+
 export function orderText(o: Row, l: Lang, fresh = false) {
   const T = tx(l);
   const who = [h(o.customer_name), o.tg_username ? `@${h(o.tg_username)}` : '', `#u${o.tg_user_id}`].filter(Boolean).join(' · ');
@@ -876,6 +1006,7 @@ export function orderText(o: Row, l: Lang, fresh = false) {
     o.discount ? `${T.promo} ${h(o.promo_code)}: −${fmt(o.discount)}` : '',
     `${T.delivery}: ${o.delivery_price ? fmt(o.delivery_price) : T.free}`,
     `<b>${T.total}: ${fmt(o.total)} ${T.cur}</b>`,
+    paidGap(o, l),
     '',
     `<i>${T.replyHint}</i>`,
   ].filter((x, i, a) => x !== '' || a[i - 1] !== '').join('\n');
@@ -915,6 +1046,68 @@ async function notifyTeamCanceled(o: Row, s: Row) {
     const m = ((o.admin_msgs ?? []) as Row[]).find((x) => String(x.chat_id) === String(chat_id));
     await send(chat_id, text, m ? { reply_parameters: { message_id: m.message_id, allow_sending_without_reply: true } } : {}, 3);
   }
+}
+
+// The shop has changed the order: the buyer gets the new contents, the team gets what is different.
+const itemLine = (i: Row, l: Lang) => {
+  const meta = [i.size, i.color && pick(i.color, 'name', l)].filter(Boolean).join(', ');
+  return `${h(pick(i, 'name', l))}${meta ? ` — ${h(meta)}` : ''}`;
+};
+const placeText = (o: Row, l: Lang) => {
+  const T = tx(l);
+  return o.delivery === 'pickup' ? `🏬 ${T.pickup}` : `🚚 ${T.delivery}${o.zone ? ` (${h(pick(o.zone, 'name', l))})` : ''}: ${h(o.address || T.map)}`;
+};
+export function buyerEditText(o: Row, changes: string[]) {
+  const l: Lang = o.lang === 'ru' ? 'ru' : 'uz';
+  const T = tx(l);
+  const money = (n: number) => `${fmt(n)} ${T.cur}`;
+  return [
+    T.buyerEdited(o.id),
+    '',
+    ...(o.items as Row[]).map((i) => `• ${itemLine(i, l)} × ${i.qty} = ${fmt(i.price * i.qty)}`),
+    giftLine(o, l),
+    '',
+    changes.includes('contact') ? `👤 ${h(o.customer_name)} · ${h(o.phone)}` : '',
+    placeText(o, l),
+    o.delivery_date ? `🗓 ${dmy(o.delivery_date)} · ${h(o.delivery_slot)}` : zoneTerm(o, l) ? `🗓 ${T.term}: ${zoneTerm(o, l)}` : '',
+    '',
+    o.discount ? `${T.promo} ${h(o.promo_code)}: −${fmt(o.discount)}` : '',
+    `${T.delivery}: ${o.delivery_price ? fmt(o.delivery_price) : T.free}`,
+    `<b>${T.total}: ${money(o.total)}</b>`,
+    o.paid && o.paid_total != null ? `${T.paidWas}: ${money(o.paid_total)}` : '',
+    o.paid && o.paid_total != null ? (o.total > o.paid_total ? T.toPay(money(o.total - o.paid_total)) : T.toReturn(money(o.paid_total - o.total))) : '',
+    '',
+    T.editedHint,
+  ].filter((x, i, a) => x !== '' || a[i - 1] !== '').join('\n');
+}
+export function teamEditText(o: Row, was: Row, changes: string[], l: Lang) {
+  const T = tx(l);
+  const lines: string[] = [];
+  const qty = (x: Row, i: Row) => Number((x.items as Row[]).find((v) => v.id === i.id && v.key === i.key)?.qty) || 0;
+  for (const i of was.items as Row[]) if (qty(o, i) < i.qty) lines.push(`➖ ${itemLine(i, l)} × ${i.qty - qty(o, i)}`);
+  for (const i of o.items as Row[]) if (qty(was, i) < i.qty) lines.push(`➕ ${itemLine(i, l)} × ${i.qty - qty(was, i)}`);
+  if (giftName(o, l) !== giftName(was, l)) lines.push(o.gift ? giftLine(o, l) : `➖ ${giftLine(was, l)}`);
+  if (changes.includes('contact')) lines.push(`👤 ${h(o.customer_name)} · ${h(o.phone)}`);
+  if (changes.includes('place')) lines.push(placeText(o, l));
+  if (changes.includes('time') && o.delivery_date) lines.push(`🗓 ${dmy(o.delivery_date)} · ${h(o.delivery_slot)}`);
+  const sum = o.total === was.total ? `${T.total}: ${fmt(o.total)} ${T.cur}` : `${T.total}: ${fmt(was.total)} → ${fmt(o.total)} ${T.cur}`;
+  return [T.teamEdited(o.id), ...lines, `<b>${sum}</b>`, paidGap(o, l)].filter(Boolean).join('\n');
+}
+async function notifyBuyerEdited(o: Row, changes: string[] = ['contact']) {
+  const r = await send(o.tg_user_id, buyerEditText(o, changes), {}, 3);
+  const edit_notice = r.ok ? 'sent' : 'failed';
+  await db.from('orders').update({ edit_notice }).eq('id', o.id).eq('rev', o.rev);
+  return edit_notice;
+}
+async function afterEdit(o: Row, was: Row, changes: string[], s: Row, by: number): Promise<Row> {
+  await refreshTeamMessages(o, s);
+  const text = teamEditText(o, was, changes, s.admin_lang === 'ru' ? 'ru' : 'uz');
+  for (const chat_id of await teamTargets(s)) {
+    if (Number(chat_id) === by) continue; // who made the change knows it
+    const m = ((o.admin_msgs ?? []) as Row[]).find((x) => String(x.chat_id) === String(chat_id));
+    await send(chat_id, text, m ? { reply_parameters: { message_id: m.message_id, allow_sending_without_reply: true } } : {}, 3);
+  }
+  return { ...o, edit_notice: await notifyBuyerEdited(o, changes) };
 }
 
 async function notifyTeamNew(o: Row, s: Row) {
@@ -1390,7 +1583,7 @@ export function ordersXlsx(os: Row[], l: Lang, sales: Row[] = []) {
       o.delivery === 'pickup' ? T.pickup : T.courier, o.delivery === 'courier' && o.zone ? pick(o.zone, 'name', l) : '',
       o.address, o.delivery_date ? dmy(o.delivery_date) : zoneTerm(o, l), o.delivery_slot,
       T.payShort[o.payment] ?? o.payment, items, (o.items as Row[]).reduce((a, i) => a + Number(i.qty || 0), 0),
-      o.subtotal, o.discount || 0, o.promo_code || '', o.delivery_price, o.total,
+      o.subtotal, o.discount || 0, [o.promo_code, o.promo_name && `(${o.promo_name})`].filter(Boolean).join(' '), o.delivery_price, o.total,
       o.courier ? `${o.courier.name} ${o.courier.phone}` : '', o.comment, o.rating ?? '', o.rating_comment || '',
     ]);
   }
@@ -1682,8 +1875,8 @@ async function onCallback(q: Row) {
 // ---------------------------------------------------------------- mini app API
 const ORDER_FIELDS_BUYER =
   'id, created_at, items, subtotal, delivery_price, total, status, delivery, address, payment, paid, courier, delivery_date, delivery_slot, ' +
-  'contact_method, promo_code, discount, rating, rating_comment, zone, receipt_at, canceled_by, pay_due, pay_hold, gift';
-const MANAGER_ACTIONS = ['admin.data', 'admin.orders', 'admin.order', 'admin.set_status', 'admin.retry_notice', 'admin.pay_hold'];
+  'contact_method, promo_code, discount, rating, rating_comment, zone, receipt_at, canceled_by, pay_due, pay_hold, gift, edited_at, paid_total';
+const MANAGER_ACTIONS = ['admin.data', 'admin.orders', 'admin.order', 'admin.set_status', 'admin.retry_notice', 'admin.pay_hold', 'admin.edit_order'];
 
 async function onAction(user: Row, age: number, b: Row) {
   const action = String(b.action ?? '');
@@ -1869,7 +2062,9 @@ async function onAction(user: Row, age: number, b: Row) {
     case 'admin.order': {
       const { data } = await db.from('orders').select('*').eq('id', Number(b.id)).maybeSingle();
       if (!data) throw new Fail('not_found', 404);
-      return { order: { ...data, receipt_url: await receiptUrl(data.receipt) } };
+      // The terms of its promo code: the change screen counts the discount again.
+      const promo = data.promo_code ? (await db.from('promos').select('code, kind, value, min_total').eq('code', data.promo_code).maybeSingle()).data : null;
+      return { order: { ...data, receipt_url: await receiptUrl(data.receipt) }, promo };
     }
     case 'admin.set_status': {
       const to = String(b.status);
@@ -1885,6 +2080,10 @@ async function onAction(user: Row, age: number, b: Row) {
       if (!o) throw new Fail('not_found', 404);
       const s = await getSettings();
       if (b.kind === 'admin') return { notice: await notifyTeamNew(o, s) };
+      if (b.kind === 'edit') {
+        if (!o.edited_at || o.status === 'canceled') throw new Fail('stale', 409);
+        return { notice: await notifyBuyerEdited(o) };
+      }
       if (b.kind === 'payment') {
         if (role !== 'owner') throw new Fail('forbidden', 403);
         if (!o.paid) throw new Fail('stale', 409);
@@ -1895,7 +2094,7 @@ async function onAction(user: Row, age: number, b: Row) {
     case 'admin.set_paid': {
       const paid = b.paid === true;
       const { data: o, error } = await db.from('orders')
-        .update({ paid, paid_at: paid ? new Date().toISOString() : null, payment_notice: null })
+        .update({ paid, paid_at: paid ? new Date().toISOString() : null, payment_notice: null, paid_total: null })
         .eq('id', Number(b.id)).eq('paid', !paid).neq('status', paid ? 'canceled' : '_')
         .select('*').maybeSingle();
       if (error) throw error;
@@ -1903,6 +2102,40 @@ async function onAction(user: Row, age: number, b: Row) {
       await refreshTeamMessages(o, await getSettings());
       if (paid) o.payment_notice = await notifyBuyerPaid(o);
       return { order: o };
+    }
+    // The order was changed after the payment, and the difference is settled: taken from the buyer or given back.
+    case 'admin.settle': {
+      const { data: o, error } = await db.from('orders').update({ paid_total: null })
+        .eq('id', Number(b.id)).eq('paid', true).eq('total', Number(b.total)).not('paid_total', 'is', null).select('*').maybeSingle();
+      if (error) throw error;
+      if (!o) throw new Fail('stale', 409);
+      await refreshTeamMessages(o, await getSettings());
+      return { order: o };
+    }
+    // Another size, one thing more or less, another address — on the buyer's word. rev and total are what the person
+    // saw: if they do not match, nothing is changed.
+    case 'admin.edit_order': {
+      const { data: o } = await db.from('orders').select('*').eq('id', Number(b.id)).maybeSingle();
+      if (!o) throw new Fail('not_found', 404);
+      if (['done', 'canceled'].includes(o.status)) throw new Fail('closed', 409);
+      if (o.rev !== Number(b.rev)) throw new Fail('stale', 409);
+      const s = await getSettings();
+      const ids = [...new Set([...(Array.isArray(b.items) ? b.items : []).map((i: Row) => Number(i.id)), ...(o.items as Row[]).map((i) => Number(i.id)),
+        Number(o.gift?.product_id), ...((s.gifts ?? []) as Row[]).map((g) => Number(g.product_id))].filter(Boolean))].slice(0, 200);
+      const [{ data: products, error: pe }, { data: promo }] = await Promise.all([
+        db.from('products').select('*').in('id', ids),
+        o.promo_code ? db.from('promos').select('*').eq('code', o.promo_code).maybeSingle() : Promise.resolve({ data: null }),
+      ]);
+      if (pe) throw pe;
+      const next = editOrder(o, products ?? [], s, b, promo);
+      if (next.total !== Number(b.total)) throw new Fail('stale', 409);
+      const changes = orderChanges(o, next);
+      if (!changes.length) return { order: o, changed: false };
+      const r = await rpc('shop_edit_order', { p_id: o.id, p_rev: o.rev, p: next });
+      const moves = (r.stock ?? []) as Row[];
+      await sendStockAlerts(moves, products ?? [], s);
+      for (const pid of new Set(moves.filter((m) => m.after > m.before).map((m) => Number(m.id)))) later(productChanged(pid));
+      return { order: await afterEdit(r.order, r.was, changes, s, user.id), changed: true };
     }
     // "Do not cancel this order by yourself", and back: then the buyer gets the whole time to pay again.
     case 'admin.pay_hold': {
@@ -1965,6 +2198,23 @@ async function onAction(user: Row, age: number, b: Row) {
       await removePhotos((data?.photos ?? []) as string[]);
       return { ok: true };
     }
+    // One action for the products that are marked in the list.
+    case 'admin.bulk_products': {
+      const ids = [...new Set(((Array.isArray(b.ids) ? b.ids : []) as unknown[]).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+      if (!ids.length || ids.length > LIMITS.bulk) throw new Fail('bad_op');
+      const op = String(b.op);
+      const until = op === 'sale' ? cleanDay(b.until) : null;
+      if (until && until < deliveryClock().today) throw new Fail('sale_date');
+      const rows = await rpc('shop_bulk', { p_ids: ids, p_op: op, p_pct: op === 'sale' ? Math.round(Number(b.pct)) || 0 : null, p_until: until }) as unknown as Row[];
+      if (op === 'delete') {
+        await removePhotos(rows.flatMap((p) => (p.photos ?? []) as string[]));
+        return { deleted: rows.map((p) => p.id) };
+      }
+      if (op === 'show' || op === 'sale') {
+        later((async () => { for (const p of rows) await productChanged(p.id); })());
+      }
+      return { products: rows };
+    }
     case 'admin.save_category': {
       const c = cleanCategory(b.category ?? {});
       const id = Number(b.category?.id) || 0;
@@ -2015,8 +2265,10 @@ async function onAction(user: Row, age: number, b: Row) {
     case 'admin.report': {
       const p_since = periodSince(b.period);
       const p_team = [...ADMIN_IDS.map(Number), ...(await managerIds())];
-      const [report, views] = await Promise.all([rpc('shop_report', { p_since }), rpc('shop_view_stats', { p_since, p_team })]);
-      return { report, views };
+      const [report, views, promos] = await Promise.all([
+        rpc('shop_report', { p_since }), rpc('shop_view_stats', { p_since, p_team }), rpc('shop_promo_report', { p_since }),
+      ]);
+      return { report, views, promos };
     }
     case 'admin.export': {
       const l: Lang = b.lang === 'ru' ? 'ru' : 'uz';
@@ -2042,15 +2294,16 @@ async function onAction(user: Row, age: number, b: Row) {
       return { ok: true };
     }
     case 'admin.marketing': {
-      const [promos, news, subs, waits, carts] = await Promise.all([
+      const [promos, news, subs, waits, carts, promo_stats] = await Promise.all([
         db.from('promos').select('*').order('created_at', { ascending: false }),
         db.from('broadcasts').select('*').order('id', { ascending: false }).limit(10),
         db.from('customers').select('tg_user_id', { count: 'exact', head: true }).eq('news', true).eq('blocked', false),
         db.from('stock_waits').select('product_id', { count: 'exact', head: true }),
         db.from('customers').select('tg_user_id', { count: 'exact', head: true }).not('cart_at', 'is', null),
+        rpc('shop_promo_report', { p_since: null }),
       ]);
       if (promos.error) throw promos.error;
-      return { promos: promos.data, broadcasts: news.data ?? [], subscribers: subs.count ?? 0, waits: waits.count ?? 0, carts: carts.count ?? 0 };
+      return { promos: promos.data, broadcasts: news.data ?? [], subscribers: subs.count ?? 0, waits: waits.count ?? 0, carts: carts.count ?? 0, promo_stats };
     }
     case 'admin.save_promo': {
       const pr = cleanPromo(b.promo ?? {});

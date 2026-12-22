@@ -701,3 +701,89 @@ Deno.test('what to add to the order: bought together, other categories in turn, 
   assertEquals(ids([1], {}, 2), [4, 5]);
   assertEquals(ids([1, 2, 3, 4, 5, 7]), []);
 });
+
+// ---------- v13: changing an order, many products at once ----------
+const placed = {
+  id: 7, rev: 0, lang: 'ru', status: 'new', paid: false, paid_total: null, customer_name: 'Ali', phone: '+998901234567', tg_user_id: 5, tg_username: null,
+  delivery: 'courier', address: 'Tashkent, Amir Temur 1', location: null, zone: null, delivery_date: '2026-12-23', delivery_slot: '10:00 – 14:00',
+  items: [{ id: 1, name_uz: 'Ko‘ylak', name_ru: 'Рубашка', size: 'M', color: { hex: '#111111', name_uz: 'Qora', name_ru: 'Чёрный' }, qty: 2, price: 90000, photo: null, key: '#111111|M', tracked: true }],
+  subtotal: 180000, discount: 0, promo_code: null, delivery_price: 30000, total: 210000, gift: null, payment: 'cash',
+};
+const change = (items: Any, customer: Any = {}) => ({
+  items, customer: { name: 'Ali', phone: '+998901234567', delivery: 'courier', zone: null, address: 'Tashkent, Amir Temur 1', date: '2026-12-23', slot: '10:00 – 14:00', ...customer },
+});
+const mine = [{ id: 1, size: 'M', color: '#111111', qty: 2 }];
+const edited = (o: Any, products: Any[], s: Any, b: Any, promo: Any = null) => {
+  const [x, y] = sides.map(([, m]) => (m as Any).editOrder(o, products, s, b, promo, clock));
+  assertEquals(x, y);
+  assertEquals((srv as Any).orderChanges(o, x), web.orderChanges(o, x));
+  return x;
+};
+
+Deno.test('changing an order: the price of the order stays, new things cost what they cost now', () => {
+  const none = { ...shirt, stock: { ...shirt.stock, '#111111|M': 0, '#eeeeee|L': 1 } }; // the last two are in this order
+  const same = edited(placed, [none, bag], settings, change(mine));
+  assertEquals([same.total, web.orderChanges(placed, same)], [210000, []]);
+  // Another size: the shirt is 100 000 by now, but this order bought it for 90 000.
+  const size = edited(placed, [none, bag], settings, change([{ id: 1, size: 'M', color: '#111111', qty: 1 }, { id: 1, size: 'L', color: '#eeeeee', qty: 1 }]));
+  assertEquals([size.subtotal, size.total, web.orderChanges(placed, size)], [180000, 210000, ['items']]);
+  assertEquals(size.items.map((i: Any) => [i.key, i.price]), [['#111111|M', 90000], ['#eeeeee|L', 90000]]);
+  const more = edited(placed, [none, bag], settings, change([...mine, { id: 2, qty: 7 }]));
+  assertEquals([more.subtotal, more.delivery_price, more.total], [530000, 0, 530000]); // the delivery is free from 500 000
+  // Deleted from the shop: it may stay or become fewer, but not more.
+  assertEquals(edited(placed, [bag], settings, change([{ ...mine[0], qty: 1 }])).subtotal, 90000);
+  const bad: [Any, string][] = [
+    [change([]), 'empty'], [change([{ ...mine[0], qty: 3 }]), 'unavailable'], [change([{ id: 1, size: 'L', color: '#eeeeee', qty: 2 }]), 'unavailable'],
+    [change([{ ...mine[0], qty: 0 }]), 'limit'], [change([{ id: 9, qty: 1 }]), 'unavailable'], [change([{ id: 1, size: 'XS', color: '#111111', qty: 1 }]), 'unavailable'],
+    [change(mine, { name: ' ' }), 'name'], [change(mine, { phone: '1' }), 'phone'], [change(mine, { address: '' }), 'address'],
+    [change(mine, { slot: '09:00 – 10:00' }), 'slot'],
+  ];
+  for (const [b, want] of bad) for (const [n, m] of sides) assertEquals(code(() => (m as Any).editOrder(placed, [none, bag], settings, b, null, clock)), want, `${n}: ${want}`);
+  const hidden = { ...bag, visible: false };
+  for (const [, m] of sides) assertEquals(code(() => (m as Any).editOrder(placed, [none, hidden], settings, change([...mine, { id: 2, qty: 1 }]), null, clock)), 'unavailable');
+  // The time that was chosen may have passed; a new time may not.
+  const late = { ...placed, delivery_date: '2026-12-20' };
+  assertEquals(edited(late, [none], settings, change(mine, { date: '2026-12-20' })).delivery_date, '2026-12-20');
+});
+
+Deno.test('changing an order: promo code, delivery, zone and gift follow the sum', () => {
+  const S = { ...settings, zones: [
+    { id: 'z1', name_uz: 'T', name_ru: 'Ташкент', price: 30000, free_from: 500000, slots: true },
+    { id: 'z3', name_uz: 'R', name_ru: 'Регионы', price: 50000, free_from: 0, slots: false, days_min: 2, days_max: 4 },
+  ], gifts: [{ id: 'g1', from: 300000, product_id: null, name_uz: 'Paypoq', name_ru: 'Носки' }] };
+  const zone = { id: 'z1', name_uz: 'T', name_ru: 'Ташкент', slots: true, days_min: 1, days_max: 1 };
+  const o = { ...placed, zone, promo_code: 'SALE10', discount: 18000, total: 192000 };
+  const promo = { code: 'SALE10', kind: 'percent', value: 10, min_total: 150000, active: false, used: 9 }; // switched off later: this order keeps it
+  const b = (items: Any, c: Any = {}) => change(items, { zone: 'z1', ...c });
+  const up = edited(o, [shirt, bag], S, b([...mine, { id: 2, qty: 4 }]), promo);
+  assertEquals([up.discount, up.delivery_price, up.total, up.gift?.name_ru], [38000, 30000, 372000, 'Носки']);
+  const down = edited(o, [shirt, bag], S, b([{ ...mine[0], qty: 1 }]), promo);
+  assertEquals([down.discount, down.total, down.gift], [0, 120000, null]); // less than the code's minimum
+  assertEquals(edited(o, [shirt, bag], S, b([{ ...mine[0], qty: 1 }]), null).discount, 9000); // the code is deleted: the same share
+  // Another zone: its price and no day to choose; the zone of the order may be gone from the settings.
+  const far = edited(o, [shirt, bag], S, b(mine, { zone: 'z3', date: '', slot: '' }), promo);
+  assertEquals([far.zone.name_ru, far.delivery_price, far.delivery_date, web.orderChanges(o, far)], ['Регионы', 50000, null, ['place', 'time']]);
+  const left = edited({ ...o, zone: { ...zone, id: 'old' }, delivery_price: 35000 }, [shirt, bag], S, b([{ ...mine[0], qty: 1 }], { zone: 'old' }), promo);
+  assertEquals([left.zone.id, left.delivery_price], ['old', 35000]);
+  const away = edited(o, [shirt, bag], S, b(mine, { delivery: 'pickup' }), promo);
+  assertEquals([away.delivery, away.zone, away.address, away.delivery_price], ['pickup', null, '', 0]);
+  // The gift is a thing of the shop and the last one is in this order: it stays.
+  const G = { ...S, gifts: [{ id: 'g2', from: 100000, product_id: 3, name_uz: '', name_ru: '' }] };
+  const cap = { ...bag, id: 3, track_stock: true, stock: { '|': 0 } };
+  const gift = { id: 'g2', from: 100000, product_id: 3, name_uz: 'Sumka', name_ru: 'Сумка', color: null, key: '|', tracked: true, photo: null };
+  assertEquals(edited({ ...o, gift }, [shirt, bag, cap], G, b([...mine, { id: 2, qty: 1 }]), promo).gift.product_id, 3);
+});
+
+Deno.test('messages about a changed order', () => {
+  const S = srv as Any;
+  const now = { ...placed, rev: 1, address: 'Chilonzor 5', paid: true, paid_total: 210000, subtotal: 140000, total: 170000,
+    items: [{ ...placed.items[0], qty: 1 }, { id: 2, name_uz: 'Sumka', name_ru: 'Сумка <b>', size: null, color: null, qty: 1, price: 50000, key: '|', tracked: false }] };
+  const ru = S.buyerEditText(now, ['items', 'place']);
+  for (const x of ['Ваш заказ №7 изменён', '• Рубашка — M, Чёрный × 1 = 90 000', 'Сумка &lt;b&gt; × 1', 'Chilonzor 5', '23.12.2026', 'Итого: 170 000 сум', 'Оплачено: 210 000', 'Вернём: <b>40 000 сум']) assert(ru.includes(x), x);
+  assert(S.buyerEditText({ ...now, lang: 'uz', total: 260000 }, ['items']).includes('Qo‘shimcha to‘lov: <b>50 000 so‘m'));
+  const team = S.teamEditText(now, placed, ['items', 'place'], 'ru');
+  assertEquals(team.split('\n'), ['✏️ <b>Заказ №7 изменён</b>', '➖ Рубашка — M, Чёрный × 1', '➕ Сумка &lt;b&gt; × 1', '🚚 Доставка: Chilonzor 5',
+    '<b>Итого: 210 000 → 170 000 сум</b>', '⚠️ Оплачено: 210 000, вернуть: 40 000']);
+  assert(S.orderText(now, 'ru').includes('вернуть: 40 000'));
+  assert(!S.orderText({ ...now, paid_total: null }, 'ru').includes('⚠️'));
+});

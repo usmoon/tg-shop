@@ -3,6 +3,10 @@
 import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1';
 
 localStorage.clear();
+// The demo waits a little before each answer, like a real server; the tests do not need the pause.
+const later = globalThis.setTimeout;
+// deno-lint-ignore no-explicit-any
+globalThis.setTimeout = ((f: any) => later(f, 0)) as any;
 const { demoCall, demoCatalog } = await import('../js/demo.js');
 const { deliveryClock, variantKeys, variantQty } = await import('../js/shared.js');
 
@@ -180,4 +184,39 @@ Deno.test('demo: gifts for the sum, their stock, and the size hint', async () =>
   assertEquals((await buy('g2')).gift.name_ru, 'Носки');
   await demoCall('cancel', { id: o.id });
   assertEquals(await left(), 1);
+});
+
+Deno.test('demo: the shop changes an order, many products at once, what the codes brought', async () => {
+  localStorage.clear();
+  const data = async () => await demoCall('admin.data');
+  const { products } = await data();
+  const p = products.find((x: { track_stock: boolean; stock: Record<string, number>; price: number }) => x.track_stock && Object.values(x.stock).filter((n) => n > 1).length > 1);
+  const [k1, k2] = Object.keys(p.stock).filter((k) => p.stock[k] > 1);
+  const it = (k: string, qty = 1) => ({ id: p.id, color: k.split('|')[0] || null, size: k.split('|')[1] || null, qty });
+  const stock = async () => (await data()).products.find((x: { id: number }) => x.id === p.id).stock;
+  const was = await stock();
+  await demoCall('admin.save_promo', { fresh: true, promo: { code: 'BLOG', kind: 'percent', value: 10 } });
+  const { id } = await demoCall('order', { items: [it(k1)], lang: 'ru', nonce: crypto.randomUUID(), customer: customer({ promo: 'BLOG' }) });
+  const o = (await demoCall('admin.order', { id })).order;
+  const send = (rev: number, items: unknown[], total: number) => demoCall('admin.edit_order', { id, rev, total, items,
+    customer: { name: 'Demo', phone: '+998901234567', delivery: 'pickup', date: o.delivery_date, slot: o.delivery_slot } });
+  const sum = p.price * 2 - Math.floor(p.price * 2 / 10);
+  await assertRejects(() => send(0, [it(k2, 2)], 1), Error, 'stale');
+  const r = await send(0, [it(k2, 2)], sum);
+  assertEquals([r.order.total, r.order.rev, r.changed], [sum, 1, true]);
+  assertEquals(await stock(), { ...was, [k2]: was[k2] - 2 });
+  await assertRejects(() => send(0, [it(k1)], sum), Error, 'stale');
+  assertEquals((await demoCall('admin.marketing')).promo_stats.filter((x: { key: string }) => x.key === 'BLOG').map((x: { orders: number; revenue: number }) => [x.orders, x.revenue]), [[1, sum]]);
+  await demoCall('admin.set_status', { id, status: 'canceled' });
+  assertEquals(await stock(), was);
+
+  const ids = products.slice(0, 2).map((x: { id: number }) => x.id);
+  const sale = await demoCall('admin.bulk_products', { ids, op: 'sale', pct: 20 });
+  assertEquals(sale.products.length, 2);
+  assert(sale.products.every((x: { price: number; old_price: number }) => x.price < x.old_price));
+  await demoCall('admin.bulk_products', { ids, op: 'sale_off' });
+  await demoCall('admin.bulk_products', { ids, op: 'hide' });
+  assertEquals((await data()).products.filter((x: { id: number; visible: boolean }) => ids.includes(x.id) && !x.visible).length, 2);
+  assertEquals((await demoCall('admin.bulk_products', { ids, op: 'delete' })).deleted.length, 2);
+  assertEquals((await data()).products.length, products.length - 2);
 });
