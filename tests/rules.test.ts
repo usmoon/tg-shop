@@ -787,3 +787,85 @@ Deno.test('messages about a changed order', () => {
   assert(S.orderText(now, 'ru').includes('вернуть: 40 000'));
   assert(!S.orderText({ ...now, paid_total: null }, 'ru').includes('⚠️'));
 });
+
+const LOOK = { id: 'l1', name_uz: 'Kuz', name_ru: 'Осень', photo: '', pct: 10, visible: true, items: [{ id: 1, color: '#111111' }, { id: 2, color: null }] };
+
+Deno.test('ready looks are cleaned the same way on both sides', () => {
+  const raw = [
+    { ...LOOK, name_ru: '', pct: '95', items: [{ id: '1', color: '#ABCDEF' }, { id: 1 }, { id: 2, color: 'red' }] },
+    { ...LOOK, photo: 'https://x/a.jpg', visible: false }, { ...LOOK, photo: 'javascript:alert(1)', id: '<b>' },
+    { ...LOOK, items: [{ id: 1 }, { id: 1 }] }, { ...LOOK, name_uz: ' ', name_ru: '' }, null, 'x',
+  ];
+  for (const [n, m] of sides) {
+    const r = (m as Any).cleanLooks(raw);
+    assertEquals(r.map((x: Any) => [x.id, x.name_ru, x.pct, x.photo, x.visible]), [['l1', 'Kuz', 90, '', true], ['l2', 'Осень', 10, 'https://x/a.jpg', false], ['l3', 'Осень', 10, '', true]], n);
+    assertEquals(r[0].items, [{ id: 1, color: '#abcdef' }, { id: 2, color: null }], n);
+    assertEquals((m as Any).cleanLooks('x'), []);
+    assertEquals((m as Any).looksOf({ looks: r }).length, 2);
+  }
+});
+
+Deno.test('a complete look takes its discount, one thing counts for one look only', () => {
+  const l = (id: number, price: number, qty = 1) => ({ id, price, qty });
+  const two = { ...LOOK, id: 'l2', pct: 50, items: [{ id: 2 }, { id: 3 }] };
+  for (const [n, m] of sides) {
+    const deals = (looks: Any, lines: Any) => (m as Any).lookDeals(looks, lines).map((x: Any) => [x.id, x.n, x.off]);
+    assertEquals(deals([LOOK], [l(1, 100000), l(2, 50000)]), [['l1', 1, 15000]], n);
+    assertEquals(deals([LOOK], [l(1, 100000, 5)]), [], n); // not complete
+    assertEquals(deals([LOOK], [l(1, 100000, 2), l(1, 100000), l(2, 50000, 2)]), [['l1', 2, 30000]], n); // two sizes of one thing
+    assertEquals(deals([LOOK, two], [l(1, 100000), l(2, 50000), l(3, 90000)]), [['l2', 1, 70000]], n); // the better one; thing 2 is used up
+    assertEquals(deals([{ ...LOOK, pct: 0 }], [l(1, 100000), l(2, 50000)]), [], n);
+  }
+});
+
+Deno.test('an order with a look: promo code, free delivery and the gift count after its discount', () => {
+  const S = { ...settings, looks: [LOOK], free_from: 240000, gifts: [{ id: 'g1', from: 230000, product_id: null, name_uz: 'P', name_ru: 'Носки' }] };
+  const promo = { code: 'SALE10', kind: 'percent', value: 10, min_total: 0, max_uses: null, used: 0, once_per_user: false, until: null, active: true };
+  const [a, b] = sides.map(([, m]) => (m as Any).buildOrder([shirt, bag], S, body(), clock));
+  assertEquals(a, b);
+  // 2 shirts and a bag, 250 000: one look (150 000) takes 15 000.
+  assertEquals([a.subtotal, a.look_discount, a.delivery_price, a.total, a.gift?.name_ru, a.looks[0].name_ru], [250000, 15000, 30000, 265000, 'Носки', 'Осень']);
+  for (const [n, m] of sides) {
+    const p = (m as Any).buildOrder([shirt, bag], S, body({}, { promo: 'sale10' }), clock, promo);
+    assertEquals([p.discount, p.total, p.gift], [23500, 241500, null], n);
+    assertEquals(code(() => (m as Any).buildOrder([shirt, bag], S, body({ look: 15000 }), clock)), 'ok', n);
+    assertEquals(code(() => (m as Any).buildOrder([shirt, bag], S, body({ look: 0 }), clock)), 'stale', n); // the buyer saw another price
+    const none = (m as Any).buildOrder([shirt, bag], settings, body(), clock);
+    assertEquals([none.looks, none.look_discount], [null, 0], n);
+  }
+});
+
+Deno.test('changing an order with a look: it stays while complete, even if the shop has removed it', () => {
+  const S = { ...settings, looks: [LOOK] };
+  const bought = { id: 'l1', name_uz: 'Kuz', name_ru: 'Осень', pct: 10, items: [{ id: 1 }, { id: 2 }], n: 1, off: 14000 };
+  const o = { ...placed, items: [...placed.items, { id: 2, name_uz: 'Sumka', name_ru: 'Сумка', price: 50000, qty: 1, key: '|', tracked: false, size: null, color: null }],
+    subtotal: 230000, looks: [bought], look_discount: 14000, total: 246000 };
+  const all = [...mine, { id: 2, qty: 1 }];
+  const same = edited(o, [shirt, bag], settings, change(all));
+  assertEquals([same.look_discount, same.total, web.orderChanges(o, same)], [14000, 246000, []]);
+  const less = edited(o, [shirt, bag], S, change(mine));
+  assertEquals([less.looks, less.look_discount, less.total], [null, 0, 210000]);
+  const more = edited(o, [shirt, bag], settings, change([...mine, { id: 2, qty: 2 }]));
+  assertEquals([more.looks[0].n, more.look_discount, more.total], [2, 28000, 282000]);
+});
+
+Deno.test('the plan of posts: chosen times, no taken or past time; a wrong group is never everyone', () => {
+  const now = Date.parse('2026-12-22T07:00:00Z'); // 12:00 in Tashkent
+  for (const [n, m] of sides) {
+    const plan = (...a: Any[]) => (m as Any).planPosts(...a);
+    assertEquals(plan(4, '2026-12-22', ['19:00', '11:00'], ['2026-12-23T06:00:00+00:00'], now),
+      ['2026-12-22T14:00:00.000Z', '2026-12-23T14:00:00.000Z', '2026-12-24T06:00:00.000Z', '2026-12-24T14:00:00.000Z'], n);
+    assertEquals([plan(2, '2026-12-22', [], [], now), plan(2, '2026-12-22', ['03:33'], [], now), plan(2, 'x', ['11:00'], [], now)], [[], [], []], n);
+    const g = (m as Any).cleanAudience;
+    assertEquals([g(undefined), g({ kind: 'bought', x: 1 }), g({ kind: 'idle', days: '60' }), g({ kind: 'size', size: ' M ' })],
+      [{ kind: 'all' }, { kind: 'bought' }, { kind: 'idle', days: 60 }, { kind: 'size', size: 'M' }], n);
+    assertEquals([g({ kind: 'idle', days: 1 }), g({ kind: 'size' }), g({ kind: 'everyone' })], [null, null, null], n);
+  }
+});
+
+Deno.test('why a post did not go out', () => {
+  assertEquals([
+    srv.postError({ ok: false, description: 'timeout' }), srv.postError({ error_code: 400, description: 'Bad Request: chat not found' }),
+    srv.postError({ error_code: 403, description: 'Forbidden: bot is not a member of the channel chat' }), srv.postError({ error_code: 400, description: 'Bad Request: wrong file' }),
+  ], ['lost', 'rights', 'rights', 'Bad Request: wrong file']);
+});

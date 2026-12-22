@@ -10,6 +10,7 @@ import {
   isWeak, weakReason, WEAK_VIEWERS, deliveryClock, fitHint, giftItem, FITS,
 } from './shared.js';
 import { installTools } from './admin-tools.js';
+import { installMarket } from './admin-market.js';
 
 const QUICK_COLORS = [
   ['#1f1f22', 'Qora', 'Чёрный'], ['#f7f6f2', 'Oq', 'Белый'], ['#a7a9ac', 'Kulrang', 'Серый'],
@@ -65,7 +66,7 @@ export function installAdmin(ctx) {
     tab: 'orders', filter: 'new', q: '', data: null, orders: null, more: false, newCount: 0, err: null, listErr: null,
     cur: null, orderErr: null, stockFilter: 'all', stockQ: '', stockProduct: null, period: 'today', report: null,
     restockAmt: '', staff: { id: '', name: '' },
-    mkt: null, news: { text: '', product_id: '' }, newsBusy: false, exporting: false,
+    mkt: null, news: { text: '', product_id: '', kind: 'all', days: 60, size: '' }, newsBusy: false, exporting: false,
   };
   S.pedit = null;
   S.edit = null;
@@ -78,8 +79,9 @@ export function installAdmin(ctx) {
   S.saving = false;
 
   const adminScreens = ['admin', 'adm_order', 'adm_courier', 'adm_product', 'adm_cat', 'adm_restock', 'adm_sell', 'adm_promo', 'adm_batch', 'adm_zone', 'adm_gift'];
-  let tools = null; // the screens of admin-tools.js, installed at the end
-  const onAdmin = () => [...adminScreens, ...tools.screens].includes(cur().name);
+  let tools = null; // the screens of admin-tools.js and admin-market.js, installed at the end
+  let market = null;
+  const onAdmin = () => [...adminScreens, ...tools.screens, ...market.screens].includes(cur().name);
   const isOwner = () => S.role === 'owner';
   const fail = (e) => { TG.haptic.err(); TG.alertBox(errText(e)); };
 
@@ -172,7 +174,7 @@ export function installAdmin(ctx) {
   // Search fields: orders are searched on the server, stock in the loaded catalogue.
   let searchTimer;
   A.search = (el) => {
-    if (tools.search(el)) return;
+    if (tools.search(el) || market.search(el)) return;
     if (el.dataset.k === 'stock') {
       S.adm.stockQ = el.value;
       const box = document.getElementById('adm-list');
@@ -366,6 +368,7 @@ export function installAdmin(ctx) {
           <div class="row-end"><b>${t('free')}</b></div></div>` : ''}
           <div style="padding:10px 14px">
             <div class="sum-row"><span>${t('goods')}</span><span>${money(o.subtotal)}</span></div>
+            ${(o.looks || []).map((x) => `<div class="sum-row disc"><span>${esc(t('lookLine', L(x, 'name'), x.pct))}${x.n > 1 ? ` × ${x.n}` : ''}</span><span>−${money(x.off)}</span></div>`).join('')}
             ${o.discount ? `<div class="sum-row disc"><span>${t('discount')} · ${esc(o.promo_code || '')}</span><span>−${money(o.discount)}</span></div>` : ''}
             <div class="sum-row"><span>${t('delivery')}</span><span>${o.delivery_price ? money(o.delivery_price) : t('free')}</span></div>
             <div class="sum-row total"><span>${t('total')}</span><span>${money(o.total)}</span></div>
@@ -848,7 +851,7 @@ export function installAdmin(ctx) {
 
   // Inputs that change the shape of the editor redraw it once the value is final.
   A.bound = (path, el, e) => {
-    if (tools.bound(path, el, e)) return;
+    if (tools.bound(path, el, e) || market.bound(path, el, e)) return;
     if (path === 'cedit.size_chart') {
       const box = document.getElementById('chart-prev');
       if (box) box.innerHTML = chartTable(S.cedit.size_chart);
@@ -941,6 +944,7 @@ export function installAdmin(ctx) {
   A['col-del'] = (d) => { S.edit.colors.splice(Number(d.i), 1); render(); };
 
   A.upload = async (input) => {
+    if (market.upload(input)) return;
     const files = [...input.files].slice(0, Math.max(0, LIMITS.photos - S.edit.photos.length - S.edit.uploading));
     input.value = '';
     if (!files.length) return;
@@ -1323,7 +1327,7 @@ export function installAdmin(ctx) {
     const stName = { sending: t('newsSending'), done: t('newsDone'), stopped: t('newsStopped') };
     const history = m.broadcasts.map((b) => `<div class="row" style="cursor:default">
       <div class="row-main"><div class="row-title">${esc(dateStr(b.created_at))} · <span class="pill bc-${b.status}">${stName[b.status] || b.status}</span></div>
-      <div class="row-sub">${t('newsStats', b.sent, b.total, b.failed)} · ${esc(String(b.text).slice(0, 70))}${String(b.text).length > 70 ? '…' : ''}</div></div>
+      <div class="row-sub">${market.groupName(b.audience) ? `${esc(market.groupName(b.audience))} · ` : ''}${t('newsStats', b.sent, b.total, b.failed)} · ${esc(String(b.text).slice(0, 70))}${String(b.text).length > 70 ? '…' : ''}</div></div>
       ${b.status === 'sending' ? `<button class="btn ghost sm" data-act="news-stop" data-id="${b.id}">${t('stop')}</button>` : ''}</div>`).join('');
     return `
       <div class="sec-h">${t('promos')}</div>
@@ -1333,6 +1337,14 @@ export function installAdmin(ctx) {
       <div class="sec-h">${t('gifts')}</div>
       <div class="sec">${giftRows()}</div>
       <div class="sec-f">${t('giftsHint')}</div>
+
+      <div class="sec-h">${t('looks')}</div>
+      <div class="sec">${market.lookRows()}</div>
+      <div class="sec-f">${t('looksHint')}</div>
+
+      <div class="sec-h">${t('posts')}</div>
+      <div class="sec">${market.postRows()}</div>
+      <div class="sec-f">${t('postsHint')}</div>
 
       <div class="sec-h">${t('remindTitle')}</div>
       <div class="chips sub">${hours}</div>
@@ -1346,9 +1358,12 @@ export function installAdmin(ctx) {
           <option value="">${t('newsNoProduct')}</option>
           ${ps.map((p) => `<option value="${p.id}"${String(n.product_id) === String(p.id) ? ' selected' : ''}>${esc(L(p, 'name'))} · ${fmt(p.price)}</option>`).join('')}
         </select></label>
+      </div>
+      ${market.newsWho()}
+      <div class="sec" style="margin-top:12px">
         <div class="acts">
           <button class="btn ghost" data-act="news-send" data-v="test"${S.adm.newsBusy ? ' disabled' : ''}>${icon.send}${t('newsTest')}</button>
-          <button class="btn" data-act="news-send" data-v="all"${S.adm.newsBusy || !m.subscribers ? ' disabled' : ''}>${t('newsAll', m.subscribers)}</button>
+          <button class="btn" data-act="news-send" data-v="all"${S.adm.newsBusy || !market.newsCount() ? ' disabled' : ''}>${t('newsSend', market.newsCount())}</button>
         </div>
       </div>
       <div class="sec-f">${t('newsHint')}</div>
@@ -1371,17 +1386,17 @@ export function installAdmin(ctx) {
     const n = S.adm.news;
     const test = d.v === 'test';
     if (n.text.trim().length < 2) { TG.haptic.err(); toast(t('newsText')); return; }
-    if (!test && !(await TG.confirmBox(t('newsConfirm', S.adm.mkt.subscribers)))) return;
+    if (!test && !(await TG.confirmBox(t('newsConfirm', market.newsCount())))) return;
     S.adm.newsBusy = true;
     render();
     try {
       if (test) await TG.ensureWriteAccess();
-      await api.call('admin.broadcast', { text: n.text.trim(), product_id: n.product_id ? Number(n.product_id) : null, test, lang: lang() });
+      await api.call('admin.broadcast', { text: n.text.trim(), product_id: n.product_id ? Number(n.product_id) : null, test, lang: lang(), audience: market.audience() });
       TG.haptic.ok();
       if (test) toast(t('newsTestSent'));
       else {
         toast(t('newsStarted'));
-        S.adm.news = { text: '', product_id: '' };
+        S.adm.news = { ...n, text: '', product_id: '' };
         await loadMarketing();
       }
     } catch (e) { fail(e); }
@@ -1813,6 +1828,7 @@ export function installAdmin(ctx) {
   };
 
   tools = installTools(ctx, { TAB_HTML, field, dateField, toggle, num, kv, fail, putOrder, orderById, fetchOrder });
+  market = installMarket(ctx, { field, toggle, num, fail, loadMarketing });
 
   // Links from Telegram: o_<id> opens an order, rs_<id> the stock of one product.
   return {

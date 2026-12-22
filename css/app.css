@@ -811,3 +811,32 @@ label:focus-within:has(> .file-in:focus-visible) { outline: 2px solid var(--acc)
 .oe-foot .link-btn { min-height: 38px; color: var(--hint); }
 .ocard-gap { margin-top: 2px; text-align: right; font-size: 13.5px; font-weight: 600; color: var(--destr); }
 #oe-sum .sum-row span:last-child { flex: none; }
+
+/* ---------- ready looks ---------- */
+.looks-box { margin: 0 var(--pad) 18px; }
+.looks-box .rail-h { margin-top: 4px; }
+.looks { margin: 0 calc(-1 * var(--pad)); padding: 0 var(--pad) 6px; scroll-padding: 0 var(--pad); }
+.lk { flex: none; width: 206px; text-align: left; scroll-snap-align: start; display: flex; flex-direction: column; gap: 3px; }
+.lk-ph { position: relative; display: block; width: 100%; aspect-ratio: 1; border-radius: var(--r); overflow: hidden; background: var(--photo); margin-bottom: 4px; }
+.lk-ph > img, .lk-mix img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.lk-name { font-size: 14.5px; font-weight: 600; line-height: 1.3; }
+.lk small { color: var(--hint); font-size: 12.5px; }
+.lk b { font-size: 14px; }
+.lk s { color: var(--hint); font-weight: 400; font-size: 12.5px; }
+/* Without its own photo a look is shown by the photos of its things. */
+.lk-mix { display: grid; width: 100%; height: 100%; gap: 2px; grid-template: 1fr 1fr / 1fr 1fr; background: var(--panel); }
+.lk-mix > span { position: relative; display: grid; place-items: center; min-width: 0; min-height: 0; overflow: hidden; background: var(--photo); color: var(--hint); }
+.lk-mix.n2 { grid-template-rows: 1fr; }
+.lk-mix.n3 > span:first-child { grid-row: span 2; }
+.lk-mix i { position: absolute; inset: 0; display: grid; place-items: center; background: #0007; color: #fff; font-style: normal; font-weight: 600; font-size: 17px; }
+.lk-big > img { display: block; width: 100%; max-height: 56dvh; object-fit: cover; }
+.lk-big .lk-mix { display: flex; height: auto; }
+.lk-big .lk-mix > span { flex: 1; aspect-ratio: 3 / 4; }
+.lk-line { padding: 14px 0; border-top: 1px solid var(--line); }
+.ph-head + .lk-line, .facts + .lk-line { margin-top: 14px; }
+.lk-line .add-top { width: 100%; }
+.lk-line .add-pick { display: block; color: var(--hint); font-size: 12.5px; }
+.cart-total .sum-row { margin-bottom: 4px; }
+.sum-row.disc > span:last-child { flex: none; } /* a long name of a look wraps, the sum does not */
+.chips.wrap { flex-wrap: wrap; }
+.btn:disabled { opacity: .45; }

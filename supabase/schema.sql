@@ -306,6 +306,10 @@ alter table public.orders add column if not exists promo_batch text;
 alter table public.orders add column if not exists promo_name text not null default '';
 update public.orders o set promo_batch = p.batch, promo_name = p.batch_name
   from public.promos p where p.code = o.promo_code and p.batch is not null and o.promo_batch is null;
+-- v14: complete looks in the order (js/shared.js lookDeals) and what they take off; who a news message is for.
+alter table public.orders add column if not exists looks jsonb;
+alter table public.orders add column if not exists look_discount integer not null default 0;
+alter table public.broadcasts add column if not exists audience jsonb not null default '{"kind": "all"}';
 
 -- Is the shop waiting for the buyer's money? A card transfer can be made at once; Click and Payme are agreed
 -- with the manager, so the time starts when the shop accepts the order. Cash, a paid order, an order with a
@@ -364,7 +368,7 @@ declare
   uid bigint := (o->>'tg_user_id')::bigint;
   it jsonb; p public.products; k text; n int; q int;
   saved public.orders; moved jsonb := '[]';
-  pr public.promos; disc int := 0; sub int := (o->>'subtotal')::int;
+  pr public.promos; disc int := 0; sub int := (o->>'subtotal')::int - coalesce((o->>'look_discount')::int, 0);
   g jsonb := nullif(o->'gift', 'null'::jsonb);
 begin
   perform pg_advisory_xact_lock(uid);
@@ -412,6 +416,7 @@ begin
       raise exception 'stale';
     end if;
   end if;
+  if sub < 0 or coalesce((o->>'look_discount')::int, 0) < 0 then raise exception 'stale'; end if;
   -- Promo code: still active, not used up, not used before by this buyer; the discount must match.
   if coalesce(o->>'promo_code', '') <> '' then
     select * into pr from public.promos where code = o->>'promo_code' for update;
@@ -424,7 +429,7 @@ begin
       raise exception 'promo_used';
     end if;
     if sub < pr.min_total then raise exception 'promo_min'; end if;
-    disc := case when pr.kind = 'percent' then sub * pr.value / 100 else least(pr.value, sub) end;
+    disc := case when pr.kind = 'percent' then sub::bigint * pr.value / 100 else least(pr.value, sub) end;
     if disc <> coalesce((o->>'discount')::int, 0) then raise exception 'stale'; end if;
     update public.promos set used = used + 1 where code = pr.code;
   elsif coalesce((o->>'discount')::int, 0) <> 0 then
@@ -432,13 +437,13 @@ begin
   end if;
   insert into public.orders (tg_user_id, tg_username, nonce, lang, customer_name, phone, delivery, address, comment, payment,
       items, subtotal, delivery_price, total, delivery_date, delivery_slot, contact_method, location, promo_code, discount, zone, gift,
-      promo_batch, promo_name)
+      promo_batch, promo_name, looks, look_discount)
   values (uid, o->>'tg_username', o->>'nonce', coalesce(o->>'lang', 'uz'), o->>'customer_name', o->>'phone', o->>'delivery',
       coalesce(o->>'address', ''), coalesce(o->>'comment', ''), o->>'payment', o->'items',
       (o->>'subtotal')::int, (o->>'delivery_price')::int, (o->>'total')::int,
       nullif(o->>'delivery_date', '')::date, coalesce(o->>'delivery_slot', ''), coalesce(o->>'contact_method', 'phone'),
       nullif(o->'location', 'null'::jsonb), nullif(o->>'promo_code', ''), disc, nullif(o->'zone', 'null'::jsonb), g,
-      pr.batch, coalesce(pr.batch_name, ''))
+      pr.batch, coalesce(pr.batch_name, ''), nullif(o->'looks', 'null'::jsonb), coalesce((o->>'look_discount')::int, 0))
   returning * into saved;
   return jsonb_build_object('order', to_jsonb(saved), 'stock', moved, 'duplicate', false);
 end $$;
@@ -558,7 +563,7 @@ language sql stable security definer set search_path = public as $$
     'delivered', (select coalesce(sum(total), 0) from live where status = 'done'),
     'items', (select coalesce(sum(qty), 0) from sold),
     'by_status', (select coalesce(jsonb_object_agg(status, n), '{}'::jsonb) from (select status, count(*) as n from o group by status) s),
-    'discounts', (select coalesce(sum(discount), 0) from live),
+    'discounts', (select coalesce(sum(discount + look_discount), 0) from live),
     'top', (select coalesce(jsonb_agg(t), '[]'::jsonb) from (
       select id, max(name_uz) as name_uz, max(name_ru) as name_ru, sum(qty) as qty, sum(amount) as amount
         from sold group by id, case when id is null then name_ru || name_uz end order by sum(qty) desc, sum(amount) desc limit 5) t),
@@ -1023,6 +1028,7 @@ begin
          location = nullif(p->'location', 'null'::jsonb), zone = nullif(p->'zone', 'null'::jsonb),
          delivery_date = nullif(p->>'delivery_date', '')::date, delivery_slot = coalesce(p->>'delivery_slot', ''),
          items = p->'items', subtotal = (p->>'subtotal')::int, discount = (p->>'discount')::int,
+         looks = nullif(p->'looks', 'null'::jsonb), look_discount = coalesce((p->>'look_discount')::int, 0),
          delivery_price = (p->>'delivery_price')::int, total = (p->>'total')::int, gift = g,
          paid_total = case when was.paid then nullif(coalesce(was.paid_total, was.total), (p->>'total')::int) end,
          rev = was.rev + 1, edited_at = now(), edit_notice = null
@@ -1094,3 +1100,84 @@ grant execute on function public.shop_edit_order(bigint, int, jsonb) to service_
 grant execute on function public.shop_sale_price(int, int) to service_role;
 grant execute on function public.shop_bulk(bigint[], text, int, date) to service_role;
 grant execute on function public.shop_promo_report(timestamptz) to service_role;
+
+-- ============================================================================================
+-- v14 (safe to run again): ready looks (columns above), posts in the channel by a schedule, news for a group of buyers.
+
+create table if not exists public.channel_posts (
+  id bigint generated by default as identity primary key,
+  product_id bigint not null references public.products (id) on delete cascade,
+  due_at timestamptz not null,
+  status text not null default 'waiting' check (status in ('waiting', 'posting', 'posted', 'failed')),
+  error text not null default '',
+  tries integer not null default 0,
+  taken_at timestamptz,
+  posted_at timestamptz,
+  created_by bigint,
+  created_at timestamptz not null default now()
+);
+create index if not exists channel_posts_due_idx on public.channel_posts (due_at) where status = 'waiting';
+alter table public.channel_posts enable row level security;
+grant all on public.channel_posts to service_role;
+
+-- The next post whose time has come, handed out once. A post that was taken and not finished in 10 minutes may already
+-- be in the channel, so it is not sent again by itself: the owner looks and decides.
+create or replace function public.shop_take_post(p_now timestamptz default now()) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare x public.channel_posts;
+begin
+  update public.channel_posts set status = 'failed', error = 'lost' where status = 'posting' and taken_at < p_now - interval '10 minutes';
+  select * into x from public.channel_posts where status = 'waiting' and due_at <= p_now order by due_at, id limit 1 for update skip locked;
+  if not found then return null; end if;
+  update public.channel_posts set status = 'posting', tries = tries + 1, taken_at = p_now where id = x.id returning * into x;
+  return to_jsonb(x);
+end $$;
+
+-- Subscribers of one group (js/shared.js cleanAudience). Cancelled orders do not count.
+create or replace function public.shop_audience(p jsonb) returns setof public.customers
+language sql stable security definer set search_path = public as $$
+  select c.* from public.customers c
+   where c.news and not c.blocked and case coalesce(p->>'kind', 'all')
+     when 'all' then true
+     when 'bought' then exists (select 1 from public.orders o where o.tg_user_id = c.tg_user_id and o.status <> 'canceled')
+     when 'never' then not exists (select 1 from public.orders o where o.tg_user_id = c.tg_user_id and o.status <> 'canceled')
+     when 'idle' then (select max(o.created_at) from public.orders o where o.tg_user_id = c.tg_user_id and o.status <> 'canceled')
+                      < now() - make_interval(days => (p->>'days')::int)
+     when 'size' then exists (select 1 from public.orders o, jsonb_array_elements(o.items) i
+                               where o.tg_user_id = c.tg_user_id and o.status <> 'canceled' and i->>'size' = p->>'size')
+     else false end;
+$$;
+create or replace function public.shop_news_count(p jsonb) returns integer
+language sql stable security definer set search_path = public as $$ select count(*)::int from public.shop_audience(p); $$;
+create or replace function public.shop_news_batch(p jsonb, p_after bigint, p_limit int) returns jsonb
+language sql stable security definer set search_path = public as $$
+  select coalesce(jsonb_agg(jsonb_build_object('tg_user_id', x.tg_user_id, 'lang', x.lang) order by x.tg_user_id), '[]'::jsonb)
+    from (select a.tg_user_id, a.lang from public.shop_audience(p) a where a.tg_user_id > p_after order by a.tg_user_id limit p_limit) x;
+$$;
+-- How many people are in each group, for the marketing screen.
+create or replace function public.shop_news_groups(p_days int[]) returns jsonb
+language sql stable security definer set search_path = public as $$
+  with c as (select tg_user_id from public.customers where news and not blocked),
+  o as (select tg_user_id, max(created_at) as last from public.orders where status <> 'canceled' group by tg_user_id),
+  z as (select i->>'size' as size, count(distinct x.tg_user_id) as n
+          from public.orders x join c on c.tg_user_id = x.tg_user_id, jsonb_array_elements(x.items) i
+         where x.status <> 'canceled' and coalesce(i->>'size', '') <> '' group by 1 order by 2 desc, 1 limit 30)
+  select jsonb_build_object(
+    'all', (select count(*) from c),
+    'bought', (select count(*) from c join o using (tg_user_id)),
+    'never', (select count(*) from c left join o using (tg_user_id) where o.last is null),
+    'idle', (select coalesce(jsonb_object_agg(d, (select count(*) from c join o using (tg_user_id) where o.last < now() - make_interval(days => d))), '{}'::jsonb)
+               from unnest(p_days) d),
+    'sizes', (select coalesce(jsonb_agg(jsonb_build_object('size', size, 'n', n) order by n desc, size), '[]'::jsonb) from z));
+$$;
+
+revoke all on function public.shop_take_post(timestamptz) from public, anon, authenticated;
+revoke all on function public.shop_audience(jsonb) from public, anon, authenticated;
+revoke all on function public.shop_news_count(jsonb) from public, anon, authenticated;
+revoke all on function public.shop_news_batch(jsonb, bigint, int) from public, anon, authenticated;
+revoke all on function public.shop_news_groups(int[]) from public, anon, authenticated;
+grant execute on function public.shop_take_post(timestamptz) to service_role;
+grant execute on function public.shop_audience(jsonb) to service_role;
+grant execute on function public.shop_news_count(jsonb) to service_role;
+grant execute on function public.shop_news_batch(jsonb, bigint, int) to service_role;
+grant execute on function public.shop_news_groups(int[]) to service_role;

@@ -854,3 +854,81 @@ Deno.test('what promo codes brought: a set is one row, new buyers, cancelled ord
   ]);
   assertEquals(await rpc(db, 'shop_promo_report', '2099-01-01T00:00:00Z'), []);
 });
+
+Deno.test('a ready look in the order: its discount is kept apart, the promo code counts after it', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 9, '#111111|L': 9 } });
+  await promo(db, { code: 'SALE10', min_total: 85000, once_per_user: false });
+  const looks = [{ id: 'l1', name_uz: 'A', name_ru: 'А', pct: 10, items: [{ id: p.id }], n: 1, off: 10000 }];
+  const req = (extra: Record<string, unknown>) => order(1, [line(p, '#111111|M')], { looks, look_discount: 10000, ...extra });
+  const { order: o } = await rpc(db, 'shop_place_order', req({ promo_code: 'SALE10', discount: 9000, total: 81000 }));
+  assertEquals([o.subtotal, o.look_discount, o.discount, o.total, o.looks], [100000, 10000, 9000, 81000, looks]);
+  // 10 % of the sum before the look, and a sum under the code's minimum once the look is counted.
+  await assertRejects(() => rpc(db, 'shop_place_order', req({ promo_code: 'SALE10', discount: 10000, total: 80000 })), Error, 'stale');
+  await assertRejects(() => rpc(db, 'shop_place_order', req({ look_discount: 20000, promo_code: 'SALE10', discount: 8000, total: 72000 })), Error, 'promo_min');
+  await assertRejects(() => rpc(db, 'shop_place_order', req({ look_discount: 100001, total: 0 })), Error, 'stale');
+  const plain = (await rpc(db, 'shop_place_order', order(2, [line(p, '#111111|M')]))).order;
+  assertEquals([plain.looks, plain.look_discount], [null, 0]);
+  assertEquals((await rpc(db, 'shop_report', null)).discounts, 19000);
+  const e = await rpc(db, 'shop_edit_order', o.id, 0, {
+    customer_name: 'Test', phone: '+998901234567', delivery: 'pickup', address: '', location: null, zone: null,
+    delivery_date: '2026-12-25', delivery_slot: '14:00 – 20:00', items: [line(p, '#111111|L')], subtotal: 100000, discount: 0,
+    looks: null, look_discount: 0, delivery_price: 0, total: 100000, gift: null,
+  });
+  assertEquals([e.order.looks, e.order.look_discount, e.order.total], [null, 0, 100000]);
+});
+
+Deno.test('posts by a schedule: each is handed out once, in time order; a lost one is not sent again', async () => {
+  const db = await freshDb();
+  const p = await product(db, {});
+  const add = async (due: string) => (await one(db, 'insert into public.channel_posts (product_id, due_at) values ($1, $2) returning id', [p.id, due])).id;
+  const late = await add('2026-12-22T14:00:00Z');
+  const early = await add('2026-12-22T06:00:00Z');
+  const take = (now: string) => rpc(db, 'shop_take_post', now);
+  assertEquals(await take('2026-12-22T05:59:00Z'), null);
+  const x = await take('2026-12-22T15:00:00Z');
+  assertEquals([x.id, x.status, x.tries], [early, 'posting', 1]);
+  assertEquals((await take('2026-12-22T15:00:00Z')).id, late);
+  assertEquals(await take('2026-12-22T15:01:00Z'), null);
+  // The server went down in the middle: the post may be in the channel already.
+  assertEquals(await take('2026-12-22T15:30:00Z'), null);
+  assertEquals((await db.query('select status, error from public.channel_posts')).rows, [{ status: 'failed', error: 'lost' }, { status: 'failed', error: 'lost' }]);
+  await db.query('delete from public.products where id = $1', [p.id]);
+  assertEquals((await one(db, 'select count(*)::int as n from public.channel_posts')).n, 0);
+});
+
+Deno.test('news for a group: who bought, who did not, who has been away, who wears a size', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 20, '#111111|L': 20 } });
+  // 1: M today; 2: L long ago; 3: only a cancelled M; 4: nothing; 5: M, no news; 6: M, blocked the bot.
+  await db.exec(`insert into public.customers (tg_user_id, lang, news, blocked) values
+    (1, 'uz', true, false), (2, 'ru', true, false), (3, 'uz', true, false), (4, 'uz', true, false), (5, 'uz', false, false), (6, 'uz', true, true)
+    on conflict (tg_user_id) do update set news = excluded.news, blocked = excluded.blocked`);
+  const buy = async (uid: number, size: string) => (await rpc(db, 'shop_place_order', order(uid, [line(p, `#111111|${size}`, 1, { size })]))).order;
+  for (const uid of [1, 5, 6]) await buy(uid, 'M');
+  const old = await buy(2, 'L');
+  await db.query(`update public.orders set created_at = now() - interval '45 days' where id = $1`, [old.id]);
+  await rpc(db, 'shop_set_status', (await buy(3, 'M')).id, 'new', 'canceled', null);
+  const who = async (a: unknown) => (await rpc(db, 'shop_news_batch', a, 0, 20)).map((x: { tg_user_id: number }) => x.tg_user_id);
+  const want: [unknown, number[]][] = [
+    [{ kind: 'all' }, [1, 2, 3, 4]], [{}, [1, 2, 3, 4]], [{ kind: 'bought' }, [1, 2]], [{ kind: 'never' }, [3, 4]],
+    [{ kind: 'idle', days: 30 }, [2]], [{ kind: 'idle', days: 60 }, []], [{ kind: 'size', size: 'M' }, [1]], [{ kind: 'size', size: 'L' }, [2]], [{ kind: 'x' }, []],
+  ];
+  for (const [a, ids] of want) {
+    assertEquals(await who(a), ids, JSON.stringify(a));
+    assertEquals(await rpc(db, 'shop_news_count', a), ids.length);
+  }
+  assertEquals(await rpc(db, 'shop_news_batch', { kind: 'all' }, 1, 2), [{ tg_user_id: 2, lang: 'ru' }, { tg_user_id: 3, lang: 'uz' }]);
+  const g = (await one(db, 'select public.shop_news_groups(array[30, 60, 90]) as r')).r;
+  assertEquals(g, { all: 4, bought: 2, never: 2, idle: { 30: 1, 60: 0, 90: 0 }, sizes: [{ size: 'L', n: 1 }, { size: 'M', n: 1 }] });
+});
+
+Deno.test('posts, groups and their functions are closed to the public key', async () => {
+  const db = await freshDb();
+  for (const f of ['shop_take_post(timestamptz)', 'shop_audience(jsonb)', 'shop_news_count(jsonb)', 'shop_news_batch(jsonb, bigint, int)', 'shop_news_groups(int[])']) {
+    const r = await one(db, `select has_function_privilege('anon', 'public.${f}', 'execute') as a, has_function_privilege('authenticated', 'public.${f}', 'execute') as u, has_function_privilege('service_role', 'public.${f}', 'execute') as s`);
+    assertEquals([r.a, r.u, r.s], [false, false, true], f);
+  }
+  const t = await one(db, `select has_table_privilege('anon', 'public.channel_posts', 'select') as a, relrowsecurity as rls from pg_class where oid = 'public.channel_posts'::regclass`);
+  assertEquals([t.a, t.rls], [false, true]);
+});

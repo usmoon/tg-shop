@@ -9,6 +9,7 @@ import {
   paymentsFor, normalizePhone, LIMITS, vkey, parseSizeChart, promoDiscount, cleanCode,
   SORTS, emptyFilter, filterCount, facets, applyFilter, compareSizes, cleanFavs, zonesOf, zoneFor, needsSlot,
   shortTime, fitHint, cardPhoto, hasBothPhotos, addOns, giftsOf, giftItem, giftFor,
+  looksOf, lookParts, lookDeals, lookOff,
 } from './shared.js';
 import { installAdmin } from './admin.js';
 import { CONFIG } from './config.js';
@@ -90,6 +91,7 @@ function errText(e) {
     confirmed: 'cancelLate', paid_order: 'cancelPaid',
     receipt_paid: 'receiptPaid', receipt_limit: 'receiptLimit', image: 'badPhoto', image_size: 'badPhoto',
     bad_price: 'needSalePrice', sale_date: 'salePast',
+    news_empty: 'newsEmpty', bad_audience: 'newsEmpty', post_limit: 'postLimit', post_plan: 'planErr', channel_rights: 'channelRights',
   };
   if (m === 'auth') return TG.inTg ? t('sessionOld') : t('openInTg');
   if (known[m]) return t(known[m]);
@@ -159,6 +161,12 @@ function cartLines() {
 }
 const cartCount = () => cartLines().reduce((a, l) => a + (l.ok ? l.qty : 0), 0);
 const subtotal = () => cartLines().reduce((a, l) => a + l.sum, 0);
+// The complete looks in the cart and what they take off (the server counts them the same way).
+const cartDeals = () => (S.catalog
+  ? lookDeals(looksOf(settings()), cartLines().filter((l) => l.ok).map((l) => ({ id: l.id, qty: l.qty, price: l.p.price }))) : []);
+const goodsSum = () => subtotal() - lookOff(cartDeals());
+const lookName = (x) => `${t('lookLine', L(x, 'name'), x.pct)}${x.n > 1 ? ` × ${x.n}` : ''}`;
+const dealRows = (deals) => deals.map((x) => `<div class="sum-row disc"><span>${esc(lookName(x))}</span><span>−${money(x.off)}</span></div>`).join('');
 
 // ---------- views ----------
 // Products this person opened or put in the cart, for the owner's report: each once per visit, sent in batches.
@@ -407,6 +415,102 @@ function pillsHTML() {
     `<button class="chip sm" data-act="f-drop" data-k="${k}" data-v="${esc(v)}" aria-label="${esc(label)} · ${t('remove')}">${k === 'color' ? `<i class="dot" style="background:${esc(v)}"></i>` : ''}${esc(label)}${icon.x}</button>`).join('')}</div>`;
 }
 
+// ---------- ready looks ----------
+// Looks whose things can all be bought now: { x: the look, parts: [{p, hex}] }.
+const looksNow = () => (S.catalog ? looksOf(settings()).map((x) => ({ x, parts: lookParts(x, S.catalog.products) })).filter((v) => v.parts) : []);
+function lookPrice(v) {
+  const sum = v.parts.reduce((a, q) => a + q.p.price, 0);
+  return { sum, off: Math.floor((sum * v.x.pct) / 100) };
+}
+const partPhoto = (q) => photosFor(q.p, q.hex)[0] || q.p.photos?.[0] || '';
+function lookFace(v) {
+  if (v.x.photo) return `<img src="${esc(v.x.photo)}" alt="" loading="lazy" draggable="false">`;
+  const more = v.parts.length - 4;
+  return `<span class="lk-mix n${Math.min(4, v.parts.length)}">${v.parts.slice(0, 4).map((q, i) =>
+    `<span>${partPhoto(q) ? `<img src="${esc(partPhoto(q))}" alt="" loading="lazy" draggable="false">` : icon.image}${i === 3 && more > 0 ? `<i>+${more}</i>` : ''}</span>`).join('')}</span>`;
+}
+function lookCard(v) {
+  const { sum, off } = lookPrice(v);
+  return `<button class="lk" data-act="look" data-id="${esc(v.x.id)}"><span class="lk-ph">${lookFace(v)}${off ? `<span class="badge sale">−${v.x.pct}%</span>` : ''}</span>
+    <span class="lk-name">${esc(L(v.x, 'name'))}</span><small>${t('lookItems', v.parts.length)}</small><b>${money(sum - off)}${off ? ` <s>${fmt(sum)}</s>` : ''}</b></button>`;
+}
+function lookSheetHTML(v) {
+  const { sum, off } = lookPrice(v);
+  const { sizes, added } = S.lsel;
+  const need = v.parts.some((q) => q.p.sizes?.length && !sizes[q.p.id]);
+  return `<div class="gal-wrap lk-big">${lookFace(v)}${off ? `<span class="badge sale">−${v.x.pct}%</span>` : ''}
+      <button class="round close" data-act="sheet-close" aria-label="${t('close')}">${icon.x}</button></div>
+    <div class="ph-head"><h2>${esc(L(v.x, 'name'))}</h2><div class="unit">${money(sum - off)}${off ? `<s>${fmt(sum)}</s>` : ''}</div></div>
+    ${off ? `<div class="facts">${t('lookHint', v.x.pct)}</div>` : ''}
+    ${v.parts.map((q) => {
+      const p = q.p;
+      const list = p.sizes?.length ? sizesFor(p, q.hex) : [];
+      const color = p.colors?.length > 1 ? L(colorOf(p, q.hex), 'name') : '';
+      return `<div class="lk-line" data-line="${p.id}">
+        <button class="add-top" data-act="open" data-id="${p.id}" data-hex="${esc(q.hex || '')}"><span class="add-ph">${partPhoto(q) ? `<img src="${esc(partPhoto(q))}" alt="" draggable="false">` : icon.image}</span>
+          <span class="add-main"><span class="add-name">${esc(L(p, 'name'))}</span>${color ? `<small>${esc(color)}</small>` : ''}<b>${money(p.price)}</b></span></button>
+        ${list.length ? `<small class="add-pick">${t(p.fit === 'small' ? 'addSizeSmall' : p.fit === 'large' ? 'addSizeLarge' : 'addSize')}</small>
+          <div class="add-sizes">${list.map((z) => `<button class="size sm${sizes[p.id] === z ? ' on' : ''}" data-act="look-size" data-id="${p.id}" data-v="${esc(z)}" aria-pressed="${sizes[p.id] === z}">${esc(z)}</button>`).join('')}</div>` : ''}
+      </div>`;
+    }).join('')}
+    <div class="buybar">${added ? `<button class="primary" data-act="sheet-cart">${t('goCart')} · ${cartCount()}</button>`
+      : `<button class="primary${need ? ' dim' : ''}" data-act="look-add">${need ? t('lookPickAll') : `${t('lookTake')} · ${money(sum - off)}`}</button>`}</div>`;
+}
+function renderLookSheet() {
+  const v = looksNow().find((x) => x.x.id === S.sheet.look);
+  if (!v) { closeSheet(); toast(t('lookGone')); return; }
+  const top = sheetEl.querySelector('.sheet')?.scrollTop || 0;
+  sheetEl.innerHTML = `<div class="backdrop" data-act="sheet-close"></div>
+    <div class="sheet psheet${S.sheet.fresh ? ' enter' : ''}" role="dialog" aria-modal="true" aria-label="${esc(L(v.x, 'name'))}">${lookSheetHTML(v)}</div>`;
+  if (!S.sheet.fresh) sheetEl.querySelector('.sheet').scrollTop = top;
+  S.sheet.fresh = false;
+  sheetEl.hidden = false;
+  document.body.classList.add('sheet-open');
+}
+A.look = (d) => {
+  const v = looksNow().find((x) => x.x.id === d.id);
+  if (!v) return;
+  TG.haptic.tap();
+  const sizes = {};
+  for (const q of v.parts) { const z = q.p.sizes?.length ? sizesFor(q.p, q.hex) : []; if (z.length === 1) sizes[q.p.id] = z[0]; }
+  S.lsel = { sizes, added: false };
+  const inside = !!S.sheet; // from a product: the look starts at the top, without the slide-in
+  if (inside) { const old = sheetEl.querySelector('.sheet'); if (old) old.scrollTop = 0; }
+  S.sheet = { kind: 'look', look: v.x.id, fresh: !inside };
+  renderLookSheet();
+  syncChrome();
+};
+A['look-size'] = (d) => {
+  S.lsel.sizes[d.id] = d.v;
+  S.lsel.added = false;
+  TG.haptic.sel();
+  renderLookSheet();
+};
+// Everything at once. A thing that is already in the cart in this size is not added again.
+A['look-add'] = () => {
+  const v = looksNow().find((x) => x.x.id === S.sheet?.look);
+  if (!v) { renderLookSheet(); return; }
+  const { sizes } = S.lsel;
+  const miss = v.parts.find((q) => q.p.sizes?.length && !sizes[q.p.id]);
+  if (miss) {
+    TG.haptic.err();
+    toast(t('lookPick', L(miss.p, 'name')));
+    const el = sheetEl.querySelector(`[data-line="${miss.p.id}"] .add-sizes`);
+    if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.classList.remove('shake'); void el.offsetWidth; el.classList.add('shake'); }
+    return;
+  }
+  for (const q of v.parts) {
+    const size = q.p.sizes?.length ? sizes[q.p.id] : null;
+    if (S.cart.some((i) => i.id === q.p.id && (i.size || null) === size && (i.color || null) === (q.hex || null))) continue;
+    if (!putInCart(q.p, size, q.hex)) return;
+  }
+  S.lsel.added = true;
+  TG.haptic.ok();
+  toast(t('lookAdded'));
+  renderLookSheet();
+  renderTabs();
+};
+
 function gridHTML() {
   if (!S.catalog.products.length) return emptyBlock(icon.bag, t('emptyShop'), t('emptyShopHint'));
   const ps = filtered();
@@ -420,7 +524,9 @@ function gridHTML() {
       ? emptyBlock(icon.search, t('nothing'), t('filterNoneHint'), `<button class="secondary" data-act="f-reset">${t('filterReset')}</button>`)
       : emptyBlock(icon.search, t('nothing'), t('nothingHint')));
   }
-  return `${tools}<div class="grid">${ps.map(card).join('')}</div>`;
+  // The looks stand first while nothing is searched for or filtered.
+  const looks = S.cat === null && !S.q.trim() && !n ? looksNow() : [];
+  return `${looks.length ? `<div class="looks-box"><div class="rail-h">${t('looks')}</div><div class="rail looks">${looks.map(lookCard).join('')}</div></div>` : ''}${tools}<div class="grid">${ps.map(card).join('')}</div>`;
 }
 // A new category or filter starts from its first model, right under the chips, which stay on screen while scrolling.
 function toFirstModel() {
@@ -690,7 +796,9 @@ function railsHTML(p) {
   const similar = S.catalog.products
     .filter((x) => x.id !== p.id && x.category_id === p.category_id && available(x) && !together.includes(x))
     .sort((a, b) => Math.abs(a.price - p.price) - Math.abs(b.price - p.price)).slice(0, 6);
-  return rail('boughtWith', together) + rail('similar', similar);
+  const looks = looksNow().filter((v) => v.parts.some((q) => q.p.id === p.id));
+  const inLooks = looks.length ? `<div class="rail-h">${t('lookWith')}</div><div class="rail">${looks.map(lookCard).join('')}</div>` : '';
+  return inLooks + rail('boughtWith', together) + rail('similar', similar);
 }
 
 function sheetHTML(p, descOpen, chartOpen) {
@@ -773,6 +881,7 @@ function sheetHTML(p, descOpen, chartOpen) {
 
 function renderSheet() {
   if (S.sheet?.kind === 'filter') { renderFilterSheet(); return; }
+  if (S.sheet?.kind === 'look') { renderLookSheet(); return; }
   const p = prod(S.sheet?.id);
   if (!p) { closeSheet(); return; }
   const old = sheetEl.querySelector('.sheet');
@@ -996,7 +1105,8 @@ V.cart = {
       return pageTitle(t('cart')) + emptyBlock(icon.bag, t('cartEmpty'), t('cartEmptyHint'), `<button class="secondary" data-act="home">${t('catalog')}</button>`);
     }
     const s = settings();
-    const sub = subtotal();
+    const deals = cartDeals();
+    const sub = subtotal() - lookOff(deals);
     // With zones: the zone of this checkout or the last order (else the first) tells the price and "free from".
     const zones = zonesOf(s);
     const z = zones.length ? zoneFor(s, S.form.zone || readJSON(KEY.profile, {})?.zone) : null;
@@ -1029,7 +1139,7 @@ V.cart = {
     const note = ff && price ? '' : `<p>${price || zones.some((x) => x.price) ? t('cartHint') : t('freeReached')}</p>`;
     const blocked = lines.some((l) => !l.ok);
     return `${pageTitle(t('cart'))}${goals ? `<div class="cart-goals">${goals}</div>` : ''}${rows}${giftRow}${addsHTML()}
-      <div class="cart-total"><div class="jami">${t('total')} · ${money(sub)}</div>${note}</div>
+      <div class="cart-total">${dealRows(deals)}<div class="jami">${t('total')} · ${money(sub)}</div>${note}</div>
       <div class="cart-actions"><button class="primary" data-act="checkout"${cartCount() && !blocked ? '' : ' disabled'}>${t('checkout')}</button></div>`;
   },
 };
@@ -1102,7 +1212,7 @@ const opt = (key, val, on, title, sub, extra = '') =>
     <span class="o-check">${on ? icon.check : ''}</span></button>`;
 
 // The promo code discount for the current cart (0 while the sum is below the code's minimum).
-function promoNow(sub = subtotal()) {
+function promoNow(sub = goodsSum()) {
   const pr = S.promo;
   if (!pr || sub < (Number(pr.min_total) || 0)) return 0;
   return promoDiscount(pr, sub);
@@ -1113,11 +1223,12 @@ function chosenZone(f = S.form) {
 }
 const zoneMissing = (f = S.form) => f.delivery === 'courier' && zonesOf(settings()).length > 0 && !chosenZone(f);
 function totals() {
-  const sub = subtotal();
+  const deals = cartDeals();
+  const sub = subtotal() - lookOff(deals); // the goods after the discount for complete looks
   const disc = promoNow(sub);
   const missing = zoneMissing();
   const del = missing ? 0 : deliveryCost(settings(), S.form.delivery, sub - disc, S.form.zone);
-  return { sub, disc, del, total: sub - disc + del, missing };
+  return { sub, deals, disc, del, total: sub - disc + del, missing };
 }
 function promoHTML(sub) {
   const pr = S.promo;
@@ -1136,7 +1247,7 @@ V.checkout = {
   html() {
     const f = S.form;
     const s = settings();
-    const { sub, disc, del, total, missing } = totals();
+    const { sub, deals, disc, del, total, missing } = totals();
     const gift = giftNow(sub - disc);
     const courierPrice = deliveryCost(s, 'courier', sub - disc);
     const zones = zonesOf(s);
@@ -1203,7 +1314,8 @@ V.checkout = {
           ${gift ? `<div class="sum-row gift"><span>${icon.gift}${t('gift')}: ${esc(giftName(gift))}</span><span>${t('free')}</span></div>` : ''}
           <button class="link-btn" data-act="back">${t('editCart')}</button></div>
         ${promoHTML(sub)}
-        <div class="sum-row"><span>${t('goods')} · ${cartCount()}</span><span>${money(sub)}</span></div>
+        <div class="sum-row"><span>${t('goods')} · ${cartCount()}</span><span>${money(subtotal())}</span></div>
+        ${dealRows(deals)}
         ${disc ? `<div class="sum-row disc"><span>${t('discount')} · ${esc(S.promo.code)}</span><span>−${money(disc)}</span></div>` : ''}
         <div class="sum-row"><span>${t('delivery')}</span><span>${missing ? '—' : del ? money(del) : t('free')}</span></div>
         <div class="sum-row total"><span>${t('total')}</span><span>${money(total)}</span></div>
@@ -1222,7 +1334,7 @@ A['promo-apply'] = async () => {
   S.promoBusy = true;
   render();
   try {
-    const r = await api.call('promo', { code, subtotal: subtotal() });
+    const r = await api.call('promo', { code, subtotal: goodsSum() });
     S.promo = r.promo;
     S.promoIn = '';
     TG.haptic.ok();
@@ -1309,7 +1421,8 @@ async function submitOrder() {
     const res = await api.call('order', {
       items,
       shown: subtotal(), // the server refuses the order if the prices are not the ones on the screen
-      gift: giftNow(subtotal() - promoNow())?.id || null, // the same for the gift
+      look: lookOff(cartDeals()), // the same for the looks and the gift
+      gift: giftNow(goodsSum() - promoNow())?.id || null,
       lang: lang(),
       nonce,
       customer: {
@@ -1476,7 +1589,7 @@ function orderCard(o) {
       ${rows ? `<div class="ocard-meta">${rows}</div>` : ''}
       ${courier}
       ${o.edited_at ? `<div class="ocard-meta"><div>✏️ ${t('editedByShop', dateStr(o.edited_at))}</div></div>` : ''}
-      <div class="ocard-total">${o.discount ? `<small>${t('discount')} ${esc(o.promo_code || '')}: −${money(o.discount)}</small>` : ''}${money(o.total)}</div>
+      <div class="ocard-total">${(o.looks || []).map((x) => `<small>${esc(lookName(x))}: −${money(x.off)}</small>`).join('')}${o.discount ? `<small>${t('discount')} ${esc(o.promo_code || '')}: −${money(o.discount)}</small>` : ''}${money(o.total)}</div>
       ${o.paid && o.paid_total != null && o.status !== 'canceled' ? `<div class="ocard-gap">${t(o.total > o.paid_total ? 'needMore' : 'willReturn', money(Math.abs(o.total - o.paid_total)))}</div>` : ''}
       ${payBox(o)}${o.status === 'canceled' && o.canceled_by === 'unpaid' ? `<div class="pay-till off">${icon.clock}<span>${t('canceledUnpaid')}</span></div>` : ''}
       ${o.status === 'new' && !o.paid ? `<button class="link-btn ocard-cancel" data-act="order-cancel" data-id="${o.id}"${S.canceling === o.id ? ' disabled' : ''}>${t(S.canceling === o.id ? 'canceling' : 'cancelMine')}</button>` : ''}

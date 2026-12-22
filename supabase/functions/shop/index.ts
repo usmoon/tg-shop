@@ -8,7 +8,7 @@
 //      added by an owner in the mini app (table staff) and may only work with orders.
 //   3. GET ?action=setup — registers the webhook, the menu button and the bot commands.
 //   4. POST {action: 'cron', key} every few minutes from the database scheduler (supabase/cron.sql):
-//      the owners' morning summary, orders that are not paid in time, cart reminders and the news broadcast.
+//      the owners' morning summary, orders that are not paid in time, posts in the channel, cart reminders and the news.
 //
 // Secrets (Edge Functions → Secrets):
 //   TELEGRAM_BOT_TOKEN  token from @BotFather
@@ -16,10 +16,11 @@
 //   WEBAPP_URL          https address of the mini app (GitHub Pages)
 //   APP_LINK            optional, e.g. https://t.me/MyShopBot/shop — default https://t.me/<bot> (Main Mini App)
 // "Verify JWT" must be OFF for this function (Telegram does not send a JWT).
-// The database needs supabase/schema.sql (v13): stock, order functions, staff, promo codes, buyers, news,
+// The database needs supabase/schema.sql (v14): stock, order functions, staff, promo codes, buyers, news,
 // favourites for lower prices, the morning summary, delivery zones, cancelling by the buyer, product views,
 // sales in the shop itself, payment receipts, sales with an end, the time to pay, gifts, sets of one-time promo codes,
-// changing an order, one action for many products, what each promo code brought.
+// changing an order, one action for many products, what each promo code brought, ready looks, posts by a schedule,
+// news for a group of buyers.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
@@ -77,7 +78,7 @@ const TX = {
     paid: '💰 To‘langan', unpaid: 'To‘lanmagan',
     contact: { phone: 'Aloqa: qo‘ng‘iroq', telegram: 'Aloqa: Telegramda yozish' },
     when: 'Vaqt', map: 'Xaritada',
-    goods: 'Mahsulotlar', delivery: 'Yetkazib berish', free: 'bepul', total: 'Jami', gift: 'Sovg‘a',
+    goods: 'Mahsulotlar', delivery: 'Yetkazib berish', free: 'bepul', total: 'Jami', gift: 'Sovg‘a', look: 'Obraz',
     replyHint: 'Xaridorga yozish uchun shu xabarga javob (reply) qiling.',
     btn: { accepted: '✅ Qabul qilish', shipping: '🚚 Kuryerga topshirish', done: '📦 Yetkazildi', canceled: '❌ Bekor qilish' },
     buyerNew: (id: number, total: string) =>
@@ -111,6 +112,11 @@ const TX = {
     paidWas: 'To‘langan',
     toPay: (sum: string) => `Qo‘shimcha to‘lov: <b>${sum}</b> — menejer qanday to‘lashni yozadi.`,
     toReturn: (sum: string) => `Qaytariladi: <b>${sum}</b> — menejer siz bilan bog‘lanadi.`,
+    postFailed: (name: string, why: string) => `⚠️ Kanalga post chiqmadi: <b>${name}</b>\nSabab: ${why}`,
+    postWhy: {
+      out: 'mahsulot tugagan yoki yashirilgan', no_channel: 'sozlamalarda kanal ko‘rsatilmagan',
+      rights: 'bot kanalda admin emas yoki post chiqarish huquqi yo‘q', lost: 'Telegram javob bermadi. Kanalni tekshiring: post chiqqan bo‘lishi mumkin',
+    } as Record<string, string>,
     teamToPay: (paid: string, sum: string) => `⚠️ To‘langan: ${paid}, yana olish kerak: ${sum}`,
     teamToReturn: (paid: string, sum: string) => `⚠️ To‘langan: ${paid}, qaytarish kerak: ${sum}`,
     byBuyer: 'xaridor tomonidan',
@@ -197,7 +203,7 @@ const TX = {
     paid: '💰 Оплачен', unpaid: 'Не оплачен',
     contact: { phone: 'Связь: позвонить', telegram: 'Связь: написать в Telegram' },
     when: 'Время', map: 'На карте',
-    goods: 'Товары', delivery: 'Доставка', free: 'бесплатно', total: 'Итого', gift: 'Подарок',
+    goods: 'Товары', delivery: 'Доставка', free: 'бесплатно', total: 'Итого', gift: 'Подарок', look: 'Образ',
     replyHint: 'Чтобы написать покупателю, ответьте (reply) на это сообщение.',
     btn: { accepted: '✅ Принять', shipping: '🚚 Передать курьеру', done: '📦 Доставлен', canceled: '❌ Отменить' },
     buyerNew: (id: number, total: string) =>
@@ -231,6 +237,11 @@ const TX = {
     paidWas: 'Оплачено',
     toPay: (sum: string) => `Нужно доплатить: <b>${sum}</b> — менеджер напишет, как это сделать.`,
     toReturn: (sum: string) => `Вернём: <b>${sum}</b> — менеджер свяжется с вами.`,
+    postFailed: (name: string, why: string) => `⚠️ Пост не вышел в канале: <b>${name}</b>\nПричина: ${why}`,
+    postWhy: {
+      out: 'товар закончился или скрыт', no_channel: 'в настройках не указан канал',
+      rights: 'бот не админ канала или не может публиковать', lost: 'Telegram не ответил. Проверьте канал: пост мог выйти',
+    } as Record<string, string>,
     teamToPay: (paid: string, sum: string) => `⚠️ Оплачено: ${paid}, ещё взять: ${sum}`,
     teamToReturn: (paid: string, sum: string) => `⚠️ Оплачено: ${paid}, вернуть: ${sum}`,
     byBuyer: 'покупателем',
@@ -316,12 +327,13 @@ export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
   receipts: 5, gifts: 5, promoBatch: 100, promos: 900, bulk: 300,
+  looks: 30, lookItems: 6, posts: 100,
 };
 const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
   'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock', 'zones',
-  'pay_hours', 'gifts',
+  'pay_hours', 'gifts', 'looks',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
 export const DIGEST_HOURS = [0, 8, 9, 10, 12];
@@ -458,6 +470,7 @@ export function cleanSettings(s: Row) {
     else if (k === 'low_stock') out[k] = LOW_STOCK.includes(Number(s[k])) ? Number(s[k]) : 2;
     else if (k === 'zones') out[k] = cleanZones(s[k]);
     else if (k === 'gifts') out[k] = cleanGifts(s[k]);
+    else if (k === 'looks') out[k] = cleanLooks(s[k]);
     else if (k === 'pay_hours') out[k] = PAY_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
@@ -546,6 +559,51 @@ export function giftFor(s: Row, products: Row[], sum: number, lines: Row[] = [])
   return null;
 }
 
+// Ready looks (see js/shared.js): things that go together, with a discount for taking all of them.
+export function cleanLooks(list: unknown) {
+  const out: Row[] = [];
+  for (const x of (Array.isArray(list) ? list : []).slice(0, LIMITS.looks) as Row[]) {
+    if (!x || typeof x !== 'object') continue;
+    const name_uz = str(x.name_uz, 60) || str(x.name_ru, 60);
+    const name_ru = str(x.name_ru, 60) || name_uz;
+    const items = ((Array.isArray(x.items) ? x.items : []) as Row[])
+      .map((i) => ({ id: int(i?.id), color: HEX.test(String(i?.color ?? '')) ? String(i.color).toLowerCase() : null }))
+      .filter((i, k, a) => i.id && a.findIndex((y) => y.id === i.id) === k).slice(0, LIMITS.lookItems);
+    if (!name_uz || items.length < 2) continue;
+    let id = /^[a-z0-9]{1,12}$/.test(String(x.id ?? '')) ? String(x.id) : '';
+    if (!id || out.some((y) => y.id === id)) {
+      let n = out.length + 1;
+      while (out.some((y) => y.id === `l${n}`)) n += 1;
+      id = `l${n}`;
+    }
+    out.push({ id, name_uz, name_ru, photo: /^https:\/\//.test(String(x.photo ?? '')) ? String(x.photo) : '', pct: Math.min(90, int(x.pct)), visible: x.visible !== false, items });
+  }
+  return out;
+}
+export const looksOf = (s: Row): Row[] => ((Array.isArray(s?.looks) ? s.looks : []) as Row[]).filter((x) => x.visible);
+export function lookDeals(looks: Row[], lines: Row[]): Row[] {
+  const left = new Map<number, number>();
+  const price = new Map<number, number>();
+  for (const l of lines) {
+    const id = Number(l.id);
+    left.set(id, (left.get(id) || 0) + l.qty);
+    price.set(id, Math.min(price.get(id) ?? Infinity, l.price));
+  }
+  const out: Row[] = [];
+  looks.filter((x) => x.pct > 0 && x.items.length && (x.items as Row[]).every((i) => left.has(i.id)))
+    .map((x) => ({ x, off: Math.floor(((x.items as Row[]).reduce((a, i) => a + price.get(i.id)!, 0) * x.pct) / 100) }))
+    .sort((a, b) => b.off - a.off || (a.x.id < b.x.id ? -1 : 1))
+    .forEach(({ x, off }) => {
+      const its = x.items as Row[];
+      const n = Math.min(...its.map((i) => left.get(i.id)!));
+      if (n < 1 || off < 1) return;
+      its.forEach((i) => left.set(i.id, left.get(i.id)! - n));
+      out.push({ id: x.id, name_uz: x.name_uz, name_ru: x.name_ru, pct: x.pct, items: its.map((i) => ({ id: i.id })), n, off: off * n });
+    });
+  return out;
+}
+export const lookOff = (deals: Row[] | null | undefined): number => (deals ?? []).reduce((a, x) => a + x.off, 0);
+
 export function paymentsFor(s: Row) {
   return PAYMENTS.filter((m) => m === 'cash' || (m === 'card' && s.card_number)
     || (m === 'click' && s.pay_click !== false) || (m === 'payme' && s.pay_payme !== false));
@@ -605,6 +663,32 @@ export function cleanCart(items: unknown) {
   })).filter((i) => i.id > 0);
 }
 
+// Posts in the channel by a schedule and the groups of the news (see js/shared.js).
+export const POST_TIMES = ['09:00', '11:00', '13:00', '15:00', '17:00', '19:00', '21:00'];
+export function planPosts(count: number, start: unknown, times: unknown, taken: string[] = [], now = Date.now()): string[] {
+  const day = cleanDay(start);
+  const ts = POST_TIMES.filter((x) => Array.isArray(times) && times.includes(x));
+  if (!day || !ts.length) return [];
+  const minute = (ms: number) => Math.floor(ms / 60000);
+  const busy = new Set(taken.map((x) => minute(Date.parse(x))));
+  const out: string[] = [];
+  for (let d = Date.parse(`${day}T00:00:00+05:00`), i = 0; i < 400 && out.length < count; i += 1, d += 86400000) {
+    for (const x of ts) {
+      const at = d + (Number(x.slice(0, 2)) * 60 + Number(x.slice(3))) * 60000;
+      if (at > now && !busy.has(minute(at)) && out.length < count) out.push(new Date(at).toISOString());
+    }
+  }
+  return out;
+}
+export const IDLE_DAYS = [30, 60, 90];
+export function cleanAudience(a: Row | null | undefined): Row | null {
+  const kind = String(a?.kind ?? 'all');
+  if (['all', 'bought', 'never'].includes(kind)) return { kind };
+  if (kind === 'idle' && IDLE_DAYS.includes(Number(a!.days))) return { kind, days: Number(a!.days) };
+  if (kind === 'size' && str(a!.size, 12)) return { kind, size: str(a!.size, 12) };
+  return null;
+}
+
 export function buildOrder(products: Row[], settings: Row, body: Row, clock = deliveryClock(), promo: Row | null = null) {
   const items = Array.isArray(body.items) ? body.items : [];
   if (!items.length) throw new Fail('empty');
@@ -658,14 +742,19 @@ export function buildOrder(products: Row[], settings: Row, body: Row, clock = de
   const subtotal = lines.reduce((a, l) => a + l.price * l.qty, 0);
   // The sum of goods the buyer saw. A sale may have ended while the mini app was open.
   if (body.shown !== undefined && Number(body.shown) !== subtotal) throw new Fail('stale', 409);
+  const looks = lookDeals(looksOf(settings), lines);
+  const look_discount = lookOff(looks);
+  // The discount for the looks that the buyer saw: the shop may have changed them.
+  if (body.look !== undefined && Number(body.look) !== look_discount) throw new Fail('stale', 409);
+  const goods = subtotal - look_discount; // everything below counts from this sum
   const code = cleanCode(c.promo);
   if (code) {
-    const why = promoProblem(promo && promo.code === code ? promo : null, subtotal, clock);
+    const why = promoProblem(promo && promo.code === code ? promo : null, goods, clock);
     if (why) throw new Fail(why);
   }
-  const discount = code ? promoDiscount(promo, subtotal) : 0;
-  const delivery_price = deliveryCost(settings, delivery, subtotal - discount, zone?.id);
-  const gift = giftFor(settings, products, subtotal - discount, lines);
+  const discount = code ? promoDiscount(promo, goods) : 0;
+  const delivery_price = deliveryCost(settings, delivery, goods - discount, zone?.id);
+  const gift = giftFor(settings, products, goods - discount, lines);
   // The gift the buyer saw. It may have run out, or the shop may have changed the gifts.
   if (body.gift !== undefined && (body.gift || null) !== (gift?.id || null)) throw new Fail('stale', 409);
   return {
@@ -674,8 +763,8 @@ export function buildOrder(products: Row[], settings: Row, body: Row, clock = de
     customer_name, phone, delivery, address, comment: str(c.comment, 500), payment,
     delivery_date: withSlot ? c.date : null, delivery_slot: withSlot ? c.slot : '',
     contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
-    items: lines, subtotal, delivery_price, total: subtotal - discount + delivery_price, status: 'new',
-    promo_code: code || null, discount, gift,
+    items: lines, subtotal, delivery_price, total: goods - discount + delivery_price, status: 'new',
+    promo_code: code || null, discount, gift, looks: looks.length ? looks : null, look_discount,
     zone: zoneCopy(zone),
   };
 }
@@ -753,12 +842,23 @@ export function editOrder(o: Row, products: Row[], settings: Row, body: Row, pro
   if (withSlot && !sameTime && !slotOpen(c.date, c.slot, clock)) throw new Fail('slot');
 
   const subtotal = items.reduce((a, l) => a + l.price * l.qty, 0);
+  const count = (list: Row[]) => {
+    const n: Record<string, number> = {};
+    for (const i of list) n[i.id] = (n[i.id] || 0) + i.qty;
+    return Object.entries(n).map((x) => x.join('×')).sort().join();
+  };
+  const own = (o.looks || []) as Row[];
+  const looks = count(items) === count(o.items) ? own
+    : lookDeals([...own, ...looksOf(settings).filter((x) => !own.some((y) => y.id === x.id))], items);
+  const look_discount = lookOff(looks);
+  const goods = subtotal - look_discount;
+  const before = o.subtotal - (o.look_discount || 0);
   let discount = 0;
-  if (o.promo_code && subtotal === o.subtotal) discount = o.discount;
-  else if (o.promo_code && promo) discount = subtotal < (Number(promo.min_total) || 0) ? 0 : promoDiscount(promo, subtotal);
-  else if (o.promo_code) discount = Math.min(o.discount, Math.floor((o.discount * subtotal) / o.subtotal));
-  const sum = subtotal - discount;
-  const sameSum = sum === o.subtotal - o.discount;
+  if (o.promo_code && goods === before) discount = o.discount;
+  else if (o.promo_code && promo) discount = goods < (Number(promo.min_total) || 0) ? 0 : promoDiscount(promo, goods);
+  else if (o.promo_code) discount = Math.min(o.discount, Math.floor((o.discount * goods) / before));
+  const sum = goods - discount;
+  const sameSum = sum === before - o.discount;
   const samePlace = delivery === o.delivery && (zone?.id || null) === (old?.id || null);
   const priced = zone ? zonesOf(settings).some((z) => z.id === zone!.id) : !zonesOf(settings).length;
   const delivery_price = delivery === 'pickup' ? 0
@@ -771,7 +871,7 @@ export function editOrder(o: Row, products: Row[], settings: Row, body: Row, pro
   return {
     customer_name, phone, delivery, address, location, zone,
     delivery_date: withSlot ? c.date : null, delivery_slot: withSlot ? c.slot : '',
-    items, subtotal, discount, delivery_price, total: sum + delivery_price, gift,
+    items, subtotal, discount, looks: looks.length ? looks : null, look_discount, delivery_price, total: sum + delivery_price, gift,
   };
 }
 export function orderChanges(o: Row, n: Row) {
@@ -975,6 +1075,9 @@ const paidGap = (o: Row, l: Lang) => {
   return o.total > o.paid_total ? T.teamToPay(fmt(o.paid_total), fmt(o.total - o.paid_total)) : T.teamToReturn(fmt(o.paid_total), fmt(o.paid_total - o.total));
 };
 
+const lookLines = (o: Row, l: Lang) => ((o.looks ?? []) as Row[]).map((x) =>
+  `${tx(l).look} «${h(pick(x, 'name', l))}»${x.n > 1 ? ` × ${x.n}` : ''} −${x.pct}%: −${fmt(x.off)}`);
+
 export function orderText(o: Row, l: Lang, fresh = false) {
   const T = tx(l);
   const who = [h(o.customer_name), o.tg_username ? `@${h(o.tg_username)}` : '', `#u${o.tg_user_id}`].filter(Boolean).join(' · ');
@@ -1003,6 +1106,7 @@ export function orderText(o: Row, l: Lang, fresh = false) {
     giftLine(o, l),
     '',
     `${T.goods}: ${fmt(o.subtotal)}`,
+    ...lookLines(o, l),
     o.discount ? `${T.promo} ${h(o.promo_code)}: −${fmt(o.discount)}` : '',
     `${T.delivery}: ${o.delivery_price ? fmt(o.delivery_price) : T.free}`,
     `<b>${T.total}: ${fmt(o.total)} ${T.cur}</b>`,
@@ -1071,6 +1175,7 @@ export function buyerEditText(o: Row, changes: string[]) {
     placeText(o, l),
     o.delivery_date ? `🗓 ${dmy(o.delivery_date)} · ${h(o.delivery_slot)}` : zoneTerm(o, l) ? `🗓 ${T.term}: ${zoneTerm(o, l)}` : '',
     '',
+    ...lookLines(o, l),
     o.discount ? `${T.promo} ${h(o.promo_code)}: −${fmt(o.discount)}` : '',
     `${T.delivery}: ${o.delivery_price ? fmt(o.delivery_price) : T.free}`,
     `<b>${T.total}: ${money(o.total)}</b>`,
@@ -1367,9 +1472,8 @@ async function runBroadcasts(budgetMs = 90000) {
     let { cursor, sent, failed } = bc;
     let finished = false;
     while (Date.now() < until) {
-      const { data: batch } = await db.from('customers').select('tg_user_id, lang')
-        .eq('news', true).eq('blocked', false).gt('tg_user_id', cursor).order('tg_user_id').limit(20);
-      if (!batch?.length) { finished = true; break; }
+      const batch = await rpc('shop_news_batch', { p: bc.audience ?? {}, p_after: cursor, p_limit: 20 }) as unknown as Row[];
+      if (!batch.length) { finished = true; break; }
       for (const c of batch) {
         const r = await sendNews(bc.text, product, c.tg_user_id, c.lang);
         if (r.ok) sent++;
@@ -1469,10 +1573,74 @@ async function maybeDigest() {
   return true;
 }
 
+// ---------------------------------------------------------------- posts in the channel by a schedule
+async function postProduct(p: Row, s: Row): Promise<Row> {
+  const langs: Lang[] = s.post_lang === 'both' ? ['uz', 'ru'] : [s.post_lang === 'ru' ? 'ru' : 'uz'];
+  const descMax = langs.length > 1 ? 220 : 450;
+  const blocks = langs.map((l) => {
+    const d = pick(p, 'desc', l);
+    return `<b>${h(pick(p, 'name', l))}</b>${d ? `\n${h(d.length > descMax ? d.slice(0, descMax - 1) + '…' : d)}` : ''}`;
+  });
+  const caption = `${blocks.join('\n\n')}\n\n${productFacts(p, langs[0]).join('\n')}`;
+  const btnText = langs.length > 1 ? `${tx('uz').orderBtn} / ${tx('ru').orderBtn.replace('🛒 ', '')}` : tx(langs[0]).orderBtn;
+  const reply_markup = { inline_keyboard: [[{ text: btnText, url: await appLink(`p_${p.id}`) }]] };
+  return p.photos?.[0]
+    ? await tg('sendPhoto', { chat_id: s.channel, photo: p.photos[0], caption, parse_mode: 'HTML', reply_markup })
+    : await send(s.channel, caption, { reply_markup });
+}
+// Why a post did not go out: a short code, or Telegram's own words.
+export function postError(r: Row) {
+  const text = String(r.description ?? '');
+  if (!Number(r.error_code)) return 'lost'; // no answer: the post may be in the channel, so it is not sent again by itself
+  return /not enough rights|administrator|not a member|chat not found|kicked|have no rights/i.test(text) ? 'rights' : text.slice(0, 200) || 'error';
+}
+// Can the bot write in the channel? Asked before a plan is made, so that it does not fail one post after another.
+async function checkChannel(s: Row) {
+  if (!s.channel) throw new Fail('no_channel');
+  const r = await tg('getChatMember', { chat_id: s.channel, user_id: Number(BOT_TOKEN.split(':')[0]) }, 2);
+  if (!r.ok && [0, 429, 500, 502, 503, 504].includes(Number(r.error_code ?? 0))) throw new Fail(`telegram: ${r.description ?? 'error'}`);
+  if (!r.ok || !['creator', 'administrator', 'member'].includes(r.result?.status) || r.result?.can_post_messages === false) throw new Fail('channel_rights');
+}
+// One post at a time: the timer comes every 5 minutes, so posts that were held up do not flood the channel.
+// The database hands a post out once; a post that Telegram refused for a while waits for the next run, 3 times at most.
+async function runPosts() {
+  const x = await rpc('shop_take_post', {}) as Row | null;
+  if (!x) return false;
+  const s = await getSettings();
+  const { data: p } = await db.from('products').select('*').eq('id', x.product_id).maybeSingle();
+  let error = !s.channel ? 'no_channel' : !p || !p.visible || !(p.track_stock ? variantKeys(p).some((k: string) => Number(p.stock?.[k]) > 0) : p.in_stock) ? 'out' : '';
+  if (!error) {
+    const r = await postProduct(p!, s);
+    if (!r.ok) {
+      if ([429, 500, 502, 503, 504].includes(Number(r.error_code)) && x.tries < 3) {
+        await db.from('channel_posts').update({ status: 'waiting', taken_at: null }).eq('id', x.id);
+        return false;
+      }
+      error = postError(r);
+    }
+  }
+  await db.from('channel_posts').update(error ? { status: 'failed', error } : { status: 'posted', error: '', posted_at: new Date().toISOString() }).eq('id', x.id);
+  if (error) {
+    const l: Lang = s.admin_lang === 'ru' ? 'ru' : 'uz';
+    const T = tx(l);
+    for (const id of ADMIN_IDS) await send(id, T.postFailed(h(pick(p ?? {}, 'name', l) || '—'), h(T.postWhy[error] ?? error)), {}, 2);
+  }
+  return !error;
+}
+async function listPosts() {
+  const [w, log] = await Promise.all([
+    db.from('channel_posts').select('*').in('status', ['waiting', 'posting']).order('due_at').order('id').limit(LIMITS.posts),
+    db.from('channel_posts').select('*').in('status', ['posted', 'failed']).order('due_at', { ascending: false }).order('id', { ascending: false }).limit(30),
+  ]);
+  if (w.error || log.error) throw w.error ?? log.error;
+  return { posts: w.data as Row[], log: log.data as Row[] };
+}
+
 async function runCron() {
   await rpc('shop_end_sales', {}).catch((e) => console.error('sales', e)); // first: the messages below show prices
   const digest = await maybeDigest().catch((e) => { console.error('digest', e); return false; });
   const pay = await chasePayments().catch((e) => { console.error('payments', e); return null; });
+  await runPosts().catch((e) => console.error('posts', e));
   const reminded = await remindCarts();
   // Product views are kept for 90 days.
   await db.from('product_views').delete().lt('day', new Date(Date.now() + 5 * 3600e3 - 90 * 86400e3).toISOString().slice(0, 10));
@@ -1583,7 +1751,9 @@ export function ordersXlsx(os: Row[], l: Lang, sales: Row[] = []) {
       o.delivery === 'pickup' ? T.pickup : T.courier, o.delivery === 'courier' && o.zone ? pick(o.zone, 'name', l) : '',
       o.address, o.delivery_date ? dmy(o.delivery_date) : zoneTerm(o, l), o.delivery_slot,
       T.payShort[o.payment] ?? o.payment, items, (o.items as Row[]).reduce((a, i) => a + Number(i.qty || 0), 0),
-      o.subtotal, o.discount || 0, [o.promo_code, o.promo_name && `(${o.promo_name})`].filter(Boolean).join(' '), o.delivery_price, o.total,
+      o.subtotal, (o.discount || 0) + (o.look_discount || 0),
+      [[o.promo_code, o.promo_name && `(${o.promo_name})`].filter(Boolean).join(' '), ...((o.looks ?? []) as Row[]).map((x) => `${T.look} «${pick(x, 'name', l)}»`)].filter(Boolean).join(', '),
+      o.delivery_price, o.total,
       o.courier ? `${o.courier.name} ${o.courier.phone}` : '', o.comment, o.rating ?? '', o.rating_comment || '',
     ]);
   }
@@ -1875,7 +2045,7 @@ async function onCallback(q: Row) {
 // ---------------------------------------------------------------- mini app API
 const ORDER_FIELDS_BUYER =
   'id, created_at, items, subtotal, delivery_price, total, status, delivery, address, payment, paid, courier, delivery_date, delivery_slot, ' +
-  'contact_method, promo_code, discount, rating, rating_comment, zone, receipt_at, canceled_by, pay_due, pay_hold, gift, edited_at, paid_total';
+  'contact_method, promo_code, discount, rating, rating_comment, zone, receipt_at, canceled_by, pay_due, pay_hold, gift, edited_at, paid_total, looks, look_discount';
 const MANAGER_ACTIONS = ['admin.data', 'admin.orders', 'admin.order', 'admin.set_status', 'admin.retry_notice', 'admin.pay_hold', 'admin.edit_order'];
 
 async function onAction(user: Row, age: number, b: Row) {
@@ -2240,8 +2410,10 @@ async function onAction(user: Row, age: number, b: Row) {
     }
     case 'admin.save_settings': {
       const data = cleanSettings(b.settings ?? {});
+      const was = ((await getSettings()).looks ?? []) as Row[];
       const { error } = await db.from('shop_settings').upsert({ id: 1, data });
       if (error) throw error;
+      await removePhotos(was.map((x) => String(x.photo ?? '')).filter((u) => u && !(data.looks as Row[]).some((x) => x.photo === u)));
       // Switched off: orders that were waiting are not cancelled later, when it is switched on again.
       if (!data.pay_hours) {
         const { error: pe } = await db.from('orders').update({ pay_due: null, pay_remind_at: null, pay_reminded_at: null }).not('pay_due', 'is', null);
@@ -2294,16 +2466,20 @@ async function onAction(user: Row, age: number, b: Row) {
       return { ok: true };
     }
     case 'admin.marketing': {
-      const [promos, news, subs, waits, carts, promo_stats] = await Promise.all([
+      const [promos, news, waits, carts, promo_stats, groups, posts] = await Promise.all([
         db.from('promos').select('*').order('created_at', { ascending: false }),
         db.from('broadcasts').select('*').order('id', { ascending: false }).limit(10),
-        db.from('customers').select('tg_user_id', { count: 'exact', head: true }).eq('news', true).eq('blocked', false),
         db.from('stock_waits').select('product_id', { count: 'exact', head: true }),
         db.from('customers').select('tg_user_id', { count: 'exact', head: true }).not('cart_at', 'is', null),
         rpc('shop_promo_report', { p_since: null }),
+        rpc('shop_news_groups', { p_days: IDLE_DAYS }),
+        db.from('channel_posts').select('due_at', { count: 'exact' }).eq('status', 'waiting').order('due_at').limit(1),
       ]);
       if (promos.error) throw promos.error;
-      return { promos: promos.data, broadcasts: news.data ?? [], subscribers: subs.count ?? 0, waits: waits.count ?? 0, carts: carts.count ?? 0, promo_stats };
+      return {
+        promos: promos.data, broadcasts: news.data ?? [], subscribers: groups.all ?? 0, groups, waits: waits.count ?? 0, carts: carts.count ?? 0, promo_stats,
+        posts: { n: posts.count ?? 0, next: posts.data?.[0]?.due_at ?? null },
+      };
     }
     case 'admin.save_promo': {
       const pr = cleanPromo(b.promo ?? {});
@@ -2361,13 +2537,16 @@ async function onAction(user: Row, age: number, b: Row) {
       }
       const { count: busy } = await db.from('broadcasts').select('id', { count: 'exact', head: true }).eq('status', 'sending');
       if (busy) throw new Fail('news_busy');
-      const { count: recent } = await db.from('broadcasts').select('id', { count: 'exact', head: true })
-        .gte('created_at', new Date(Date.now() - 24 * 3600e3).toISOString());
-      if ((recent ?? 0) >= 2) throw new Fail('news_limit');
-      const { count: total } = await db.from('customers').select('tg_user_id', { count: 'exact', head: true })
-        .eq('news', true).eq('blocked', false);
+      const audience = cleanAudience(b.audience);
+      if (!audience) throw new Fail('bad_audience');
+      // Nobody likes a shop that writes all day: 4 a day, and not more than 2 of them to everyone.
+      const { data: recent } = await db.from('broadcasts').select('audience').gte('created_at', new Date(Date.now() - 24 * 3600e3).toISOString());
+      const toAll = (recent ?? []).filter((x: Row) => (x.audience?.kind ?? 'all') === 'all').length;
+      if ((recent ?? []).length >= 4 || (audience.kind === 'all' && toAll >= 2)) throw new Fail('news_limit');
+      const total = Number(await rpc('shop_news_count', { p: audience })) || 0;
+      if (!total) throw new Fail('news_empty');
       const { data: bc, error } = await db.from('broadcasts')
-        .insert({ text, product_id: pid, created_by: user.id, total: total ?? 0 }).select('*').single();
+        .insert({ text, product_id: pid, created_by: user.id, total, audience }).select('*').single();
       if (error) throw error;
       later(runBroadcasts(100000));
       return { broadcast: bc };
@@ -2393,22 +2572,43 @@ async function onAction(user: Row, age: number, b: Row) {
       if (!s.channel) throw new Fail('no_channel');
       const { data: p } = await db.from('products').select('*').eq('id', Number(b.id)).maybeSingle();
       if (!p) throw new Fail('not_found', 404);
-      const langs: Lang[] = s.post_lang === 'both' ? ['uz', 'ru'] : [s.post_lang === 'ru' ? 'ru' : 'uz'];
-      const descMax = langs.length > 1 ? 220 : 450;
-      const blocks = langs.map((l) => {
-        const d = pick(p, 'desc', l);
-        return `<b>${h(pick(p, 'name', l))}</b>${d ? `\n${h(d.length > descMax ? d.slice(0, descMax - 1) + '…' : d)}` : ''}`;
-      });
-      const T = tx(langs[0]);
-      const facts = productFacts(p, langs[0]);
-      const caption = `${blocks.join('\n\n')}\n\n${facts.join('\n')}`;
-      const btnText = langs.length > 1 ? `${tx('uz').orderBtn} / ${tx('ru').orderBtn.replace('🛒 ', '')}` : T.orderBtn;
-      const reply_markup = { inline_keyboard: [[{ text: btnText, url: await appLink(`p_${p.id}`) }]] };
-      const r = p.photos?.[0]
-        ? await tg('sendPhoto', { chat_id: s.channel, photo: p.photos[0], caption, parse_mode: 'HTML', reply_markup })
-        : await send(s.channel, caption, { reply_markup });
-      if (!r.ok) throw new Fail(`telegram: ${r.description ?? 'error'}`);
+      const r = await postProduct(p, s);
+      if (!r.ok) throw new Fail(postError(r) === 'rights' ? 'channel_rights' : `telegram: ${r.description ?? 'error'}`);
       return { ok: true };
+    }
+    // Posts by a schedule: `ids` in this order, from the day `start`, at the chosen times.
+    case 'admin.posts': return await listPosts();
+    case 'admin.plan_posts': {
+      await checkChannel(await getSettings());
+      const ids = [...new Set(((Array.isArray(b.ids) ? b.ids : []) as unknown[]).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+      const { data: found, error: fe } = await db.from('products').select('id').in('id', ids.length ? ids : [0]).eq('visible', true);
+      if (fe) throw fe;
+      const list = ids.filter((id) => (found ?? []).some((p: Row) => Number(p.id) === id));
+      const { posts } = await listPosts();
+      if (!list.length) throw new Fail('not_found', 404);
+      if (posts.length + list.length > LIMITS.posts) throw new Fail('post_limit');
+      const start = cleanDay(b.start);
+      const due = start && start >= deliveryClock().today ? planPosts(list.length, start, b.times, posts.map((x) => String(x.due_at))) : [];
+      if (due.length < list.length) throw new Fail('post_plan');
+      const { error } = await db.from('channel_posts').insert(list.map((product_id, i) => ({ product_id, due_at: due[i], created_by: user.id })));
+      if (error) throw error;
+      return { ...(await listPosts()), added: list.length };
+    }
+    // Take posts out of the plan (all of them, or one), or clear a failed one from the list.
+    case 'admin.drop_posts': {
+      const q = db.from('channel_posts').delete();
+      const { error } = b.all === true ? await q.eq('status', 'waiting') : await q.eq('id', Number(b.id)).in('status', ['waiting', 'failed']);
+      if (error) throw error;
+      return await listPosts();
+    }
+    case 'admin.post_again': {
+      await checkChannel(await getSettings());
+      const { data, error } = await db.from('channel_posts').update({ status: 'waiting', error: '', tries: 0, taken_at: null, due_at: new Date().toISOString() })
+        .eq('id', Number(b.id)).eq('status', 'failed').select('id').maybeSingle();
+      if (error) throw error;
+      if (!data) throw new Fail('stale', 409);
+      later(runPosts());
+      return await listPosts();
     }
     case 'admin.post_shop': {
       const s = await getSettings();

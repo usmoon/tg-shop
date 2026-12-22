@@ -220,3 +220,45 @@ Deno.test('demo: the shop changes an order, many products at once, what the code
   assertEquals((await demoCall('admin.bulk_products', { ids, op: 'delete' })).deleted.length, 2);
   assertEquals((await data()).products.length, products.length - 2);
 });
+
+Deno.test('demo: a ready look in the order, posts by a schedule, news for a group', async () => {
+  localStorage.clear();
+  const { lookParts, sizesFor, lookDeals, lookOff } = await import('../js/shared.js');
+  // deno-lint-ignore no-explicit-any
+  type Any = any;
+  const cat = await demoCatalog();
+  const look = cat.settings.looks[0];
+  const parts = lookParts(look, cat.products) as Any[];
+  assert(parts, 'the demo look can be bought');
+  const items = parts.map((q) => ({ id: q.p.id, color: q.hex, size: q.p.sizes.length ? sizesFor(q.p, q.hex)[0] : null, qty: 1 }));
+  const off = lookOff(lookDeals([look], parts.map((q) => ({ id: q.p.id, qty: 1, price: q.p.price }))));
+  assert(off > 0);
+  const send = (extra: Record<string, unknown>, c = {}) => demoCall('order', { items, lang: 'ru', nonce: crypto.randomUUID(), customer: customer(c), ...extra });
+  await assertRejects(() => send({ look: 0 }), Error, 'stale');
+  const discounts = async () => (await demoCall('admin.report', { period: 'all' })).report.discounts;
+  const before = await discounts(); // the orders of the tests above are still there
+  const o = await send({ look: off }, { promo: 'SALE10' });
+  const sum = parts.reduce((a, q) => a + q.p.price, 0) - off;
+  assertEquals(o.total, sum - Math.floor(sum / 10));
+  assertEquals(await discounts() - before, off + Math.floor(sum / 10));
+
+  const { tomorrow } = deliveryClock();
+  const ids = cat.products.slice(0, 3).map((p: Any) => p.id);
+  const plan = await demoCall('admin.plan_posts', { ids, start: tomorrow, times: ['11:00', '19:00'] });
+  assertEquals([plan.added, plan.posts.length, plan.posts.map((x: Any) => x.product_id)], [3, 3, ids]);
+  await assertRejects(() => demoCall('admin.plan_posts', { ids, start: tomorrow, times: [] }), Error, 'post_plan');
+  assertEquals((await demoCall('admin.marketing')).posts, { n: 3, next: plan.posts[0].due_at });
+  assertEquals((await demoCall('admin.drop_posts', { id: plan.posts[0].id })).posts.length, 2);
+  assertEquals((await demoCall('admin.drop_posts', { all: true })).posts.length, 0);
+
+  const size = items.find((i) => i.size)!.size;
+  const m = await demoCall('admin.marketing');
+  if (m.groups.all) {
+    assertEquals([m.groups.bought, m.groups.never, m.groups.idle[60]], [1, 0, 0]);
+    assert(m.groups.sizes.some((z: Any) => z.size === size));
+    await assertRejects(() => demoCall('admin.broadcast', { text: 'Hello', audience: { kind: 'never' } }), Error, 'news_empty');
+    await assertRejects(() => demoCall('admin.broadcast', { text: 'Hello', audience: { kind: 'x' } }), Error, 'bad_audience');
+    await demoCall('admin.broadcast', { text: 'Hello', audience: { kind: 'size', size } });
+    assertEquals((await demoCall('admin.marketing')).broadcasts[0].audience, { kind: 'size', size });
+  }
+});

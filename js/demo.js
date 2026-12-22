@@ -2,7 +2,7 @@
 import {
   cleanProduct, cleanCategory, cleanSettings, buildOrder, STATUSES, cleanCourier, variantKeys, variantQty,
   cleanPromo, cleanCode, newCodes, promoProblem, PROMO_RE, deliveryClock, LIMITS, endSale,
-  payWaits, payTimes, editOrder, orderChanges, salePrice, regularPrice, cleanDay,
+  payWaits, payTimes, editOrder, orderChanges, salePrice, regularPrice, cleanDay, planPosts, cleanAudience, IDLE_DAYS,
 } from './shared.js';
 
 const CHART_TOPS = 'O‘lcham / Размер | Ko‘krak, sm / Грудь, см | Bel, sm / Талия, см | Bo‘y, sm / Рост, см\nXS | 82–86 | 66–70 | 160–168\nS | 86–90 | 70–74 | 165–172\nM | 90–96 | 74–80 | 170–178\nL | 96–102 | 80–86 | 175–183\nXL | 102–108 | 86–92 | 180–188\nXXL | 108–114 | 92–98 | 185–193';
@@ -206,7 +206,7 @@ function defaults() {
     card_number: '8600 0000 0000 0000', card_owner: 'DEMO',
     channel: '', contact: '', orders_chat: '', post_lang: 'uz', admin_lang: 'uz',
     pay_click: true, pay_payme: true, seller_info: '', remind_hours: 3, digest_hour: 9, low_stock: 2, pay_hours: 24,
-    zones: clone(DEMO_ZONES), gifts: clone(DEMO_GIFTS),
+    zones: clone(DEMO_ZONES), gifts: clone(DEMO_GIFTS), looks: clone(DEMO_LOOKS),
   };
   return {
     categories, products, settings, orders: [], staff: [], seq: { product: 100, category: 100, order: 1000, broadcast: 0 },
@@ -225,6 +225,12 @@ const DEMO_ZONES = [
 const DEMO_GIFTS = [
   { id: 'g1', from: 300000, product_id: null, name_uz: 'Paypoq, 1 juft', name_ru: 'Носки, 1 пара' },
   { id: 'g2', from: 800000, product_id: 3, name_uz: '', name_ru: '' },
+];
+
+// Ready looks of the demo.
+const DEMO_LOOKS = [
+  { id: 'l1', name_uz: 'Har kunlik', name_ru: 'На каждый день', photo: '', pct: 10, visible: true, items: [{ id: 9, color: '#a7a9ac' }, { id: 8, color: '#4a6a94' }, { id: 4, color: '#f7f6f2' }] },
+  { id: 'l2', name_uz: 'Yengil klassika', name_ru: 'Лёгкая классика', photo: '', pct: 0, visible: true, items: [{ id: 7, color: '#bfd4e8' }, { id: 1, color: '#d9c7ae' }] },
 ];
 
 // ---------- localStorage "database" ----------
@@ -249,7 +255,10 @@ function load() {
   if (db.settings && db.settings.zones === undefined) db.settings.zones = clone(DEMO_ZONES); // saved before the zones
   if (db.settings) db.settings.pay_hours ??= 24; // saved before the time to pay
   if (db.settings) db.settings.gifts ??= clone(DEMO_GIFTS); // saved before the gifts
+  if (db.settings) db.settings.looks ??= clone(DEMO_LOOKS); // saved before the looks
   db.products.forEach((p) => { p.fit ??= ''; p.model_photos ??= []; });
+  db.posts ??= []; // posts in the channel by a schedule
+  db.seq.post ??= 0;
   db.sales ??= []; // sold in the shop itself
   db.seq.sale ??= 0;
   db.orders.forEach((o) => { o.rev ??= 0; }); // saved before the shop could change an order
@@ -370,9 +379,9 @@ function placeOrder(d, o, me) {
   let pr = null;
   if (o.promo_code) {
     pr = (d.promos || []).find((x) => x.code === o.promo_code);
-    if (!pr || promoProblem(pr, o.subtotal) === 'promo') fail('promo');
+    if (!pr || promoProblem(pr, o.subtotal - o.look_discount) === 'promo') fail('promo');
     if (pr.once_per_user && d.orders.some((x) => x.tg_user_id === me.id && x.promo_code === pr.code && x.status !== 'canceled')) fail('promo_used');
-    if (o.subtotal < pr.min_total) fail('promo_min');
+    if (o.subtotal - o.look_discount < pr.min_total) fail('promo_min');
   } else if (o.discount) fail('stale');
   moves.forEach((m) => { m.p.stock[m.key] = m.after; m.p.version = (m.p.version || 0) + 1; });
   if (pr) pr.used += 1;
@@ -473,6 +482,26 @@ function promoReport(d, since = 0) {
     .sort((a, b) => b.revenue - a.revenue || b.orders - a.orders);
 }
 
+// shop_news_groups: the demo has one subscriber, the visitor.
+function newsGroups(d) {
+  const on = d.news ? 1 : 0;
+  const live = d.orders.filter((o) => o.status !== 'canceled');
+  const last = Math.max(0, ...live.map((o) => Date.parse(o.created_at)));
+  const sizes = [...new Set(live.flatMap((o) => o.items.map((i) => i.size)).filter(Boolean))].sort();
+  return {
+    all: on, bought: live.length ? on : 0, never: live.length ? 0 : on,
+    idle: Object.fromEntries(IDLE_DAYS.map((n) => [n, last && last < Date.now() - n * 86400000 ? on : 0])),
+    sizes: on ? sizes.map((size) => ({ size, n: 1 })) : [],
+  };
+}
+// The posts of the plan. In the demo the time of a post simply passes.
+const waitingPosts = (d) => d.posts.filter((x) => x.status === 'waiting').sort((a, b) => a.due_at.localeCompare(b.due_at));
+function listPosts(d) {
+  for (const x of d.posts) if (x.status === 'waiting' && Date.parse(x.due_at) <= Date.now()) Object.assign(x, { status: 'posted', posted_at: x.due_at });
+  d.posts = d.posts.filter((x) => d.products.some((p) => p.id === x.product_id));
+  return clone({ posts: waitingPosts(d), log: d.posts.filter((x) => x.status !== 'waiting').sort((a, b) => b.due_at.localeCompare(a.due_at)).slice(0, 30) });
+}
+
 // Back-in-stock requests whose variant can be bought again are "sent" (dropped) in the demo.
 function takeWaits(d) {
   d.waits = (d.waits || []).filter((w) => {
@@ -540,7 +569,7 @@ function report(d, period) {
   os.forEach((o) => { by[o.status] = (by[o.status] || 0) + 1; });
   const rated = os.filter((o) => o.rating).sort((a, b) => String(b.rated_at).localeCompare(String(a.rated_at)));
   return {
-    discounts: live.reduce((a, o) => a + (o.discount || 0), 0),
+    discounts: live.reduce((a, o) => a + (o.discount || 0) + (o.look_discount || 0), 0),
     rating_n: rated.length,
     rating_avg: rated.length ? Math.round((rated.reduce((a, o) => a + o.rating, 0) / rated.length) * 10) / 10 : null,
     reviews: rated.slice(0, 10).map((o) => ({ id: o.id, customer_name: o.customer_name, rating: o.rating, rating_comment: o.rating_comment, rated_at: o.rated_at })),
@@ -630,7 +659,8 @@ export async function demoCall(action, b) {
     case 'admin.marketing':
       return clone({
         promos: d.promos, broadcasts: d.broadcasts.slice(0, 10), subscribers: d.news ? 1 : 0, waits: d.waits.length,
-        carts: 0, promo_stats: promoReport(d),
+        carts: 0, promo_stats: promoReport(d), groups: newsGroups(d),
+        posts: { n: waitingPosts(d).length, next: waitingPosts(d)[0]?.due_at || null },
       });
     case 'admin.save_promo': {
       const pr = cleanPromo(b.promo || {});
@@ -669,10 +699,15 @@ export async function demoCall(action, b) {
       const text = String(b.text || '').trim().slice(0, LIMITS.news);
       if (text.length < 2) fail('news_text');
       if (b.test) return { test: true };
-      if (d.broadcasts.filter((x) => Date.parse(x.created_at) > Date.now() - 86400000).length >= 2) fail('news_limit');
-      const total = d.news ? 1 : 0;
+      const audience = cleanAudience(b.audience);
+      if (!audience) fail('bad_audience');
+      const recent = d.broadcasts.filter((x) => Date.parse(x.created_at) > Date.now() - 86400000);
+      if (recent.length >= 4 || (audience.kind === 'all' && recent.filter((x) => (x.audience?.kind || 'all') === 'all').length >= 2)) fail('news_limit');
+      const g = newsGroups(d);
+      const total = audience.kind === 'idle' ? g.idle[audience.days] : audience.kind === 'size' ? g.sizes.find((z) => z.size === audience.size)?.n || 0 : g[audience.kind];
+      if (!total) fail('news_empty');
       const bc = {
-        id: ++d.seq.broadcast, text, product_id: b.product_id || null, created_at: new Date().toISOString(),
+        id: ++d.seq.broadcast, text, product_id: b.product_id || null, created_at: new Date().toISOString(), audience,
         status: 'done', total, sent: total, failed: 0, finished_at: new Date().toISOString(),
       };
       d.broadcasts.unshift(bc);
@@ -840,6 +875,26 @@ export async function demoCall(action, b) {
       return { settings: clone(d.settings) };
     case 'admin.upload':
       return { url: `data:${b.type || 'image/jpeg'};base64,${b.data}` };
+    // The demo has no channel, but the plan can be made and looked at.
+    case 'admin.posts':
+      return listPosts(d);
+    case 'admin.plan_posts': {
+      const ids = [...new Set((b.ids || []).map(Number))].filter((id) => d.products.some((p) => p.id === id && p.visible));
+      const was = waitingPosts(d);
+      if (!ids.length) fail('not_found');
+      if (was.length + ids.length > LIMITS.posts) fail('post_limit');
+      const start = cleanDay(b.start);
+      const due = start && start >= deliveryClock().today ? planPosts(ids.length, start, b.times, was.map((x) => x.due_at)) : [];
+      if (due.length < ids.length) fail('post_plan');
+      ids.forEach((product_id, i) => d.posts.push({ id: ++d.seq.post, product_id, due_at: due[i], status: 'waiting', error: '', posted_at: null }));
+      persist();
+      return { ...listPosts(d), added: ids.length };
+    }
+    case 'admin.drop_posts':
+      d.posts = d.posts.filter((x) => (b.all === true ? x.status !== 'waiting' : x.id !== Number(b.id)));
+      persist();
+      return listPosts(d);
+    case 'admin.post_again':
     case 'admin.post_product':
     case 'admin.post_shop':
       throw new Error('demo_post');

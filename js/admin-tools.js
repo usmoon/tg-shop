@@ -75,6 +75,7 @@ export function installTools(ctx, adm) {
     TG.haptic.tap();
     openSheet(t('pickedN', ps.length), `<div class="more-list">
       ${item('bulk-sale', '', 'tag', t('bulkSale'), t('bulkSaleSub'))}
+      ${ps.some((p) => p.visible) ? item('bulk-post', '', 'send', t('bulkPost'), t('bulkPostSub')) : ''}
       ${ps.some((p) => p.old_price > p.price) ? item('bulk', 'sale_off', 'refresh', t('bulkOff'), t('bulkOffSub')) : ''}
       ${ps.some((p) => p.visible) ? item('bulk', 'hide', 'eyeOff', t('bulkHide'), t('bulkHideSub')) : ''}
       ${ps.some((p) => !p.visible) ? item('bulk', 'show', 'eye', t('bulkShow'), t('bulkShowSub')) : ''}
@@ -251,6 +252,7 @@ export function installTools(ctx, adm) {
     const giftOf = (x) => (x.gift ? L(x.gift, 'name') : '');
     return `<div style="padding:10px 14px">
       ${row(t('goods'), money(next.subtotal), fmt(o.subtotal))}
+      ${(next.looks || o.looks || []).map((x) => { const y = next.looks?.find((z) => z.id === x.id); return row(esc(t('lookLine', L(x, 'name'), x.pct)), y ? `−${money(y.off)}` : money(0), y && o.looks?.some((z) => z.id === x.id && z.off === y.off) ? undefined : `−${fmt(o.looks?.find((z) => z.id === x.id)?.off || 0)}`, ' disc'); }).join('')}
       ${o.promo_code && (next.discount || o.discount) ? row(`${t('discount')} · ${esc(o.promo_code)}`, `−${money(next.discount)}`, `−${fmt(o.discount)}`, ' disc') : ''}
       ${row(t('delivery'), del(next, money), del(o, fmt))}
       ${next.gift || o.gift ? `<div class="sum-row gift"><span>${icon.gift}${t('gift')}</span><span>${next.gift ? esc(giftOf(next)) : `<s>${esc(giftOf(o))}</s>`}</span></div>` : ''}

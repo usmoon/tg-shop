@@ -16,12 +16,13 @@ export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
   receipts: 5, gifts: 5, promoBatch: 100, promos: 900, bulk: 300,
+  looks: 30, lookItems: 6, posts: 100,
 };
 export const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
   'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock', 'zones',
-  'pay_hours', 'gifts',
+  'pay_hours', 'gifts', 'looks',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
 // Morning summary for the owners: the Tashkent hour it comes at (0 = off) and what counts as "running out".
@@ -219,6 +220,7 @@ export function cleanSettings(s) {
     else if (k === 'low_stock') out[k] = LOW_STOCK.includes(Number(s[k])) ? Number(s[k]) : 2;
     else if (k === 'zones') out[k] = cleanZones(s[k]);
     else if (k === 'gifts') out[k] = cleanGifts(s[k]);
+    else if (k === 'looks') out[k] = cleanLooks(s[k]);
     else if (k === 'pay_hours') out[k] = PAY_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
@@ -316,6 +318,67 @@ export function giftFor(settings, products, sum, lines = []) {
     if (item) return item;
   }
   return null;
+}
+
+// ---------- ready looks ----------
+// settings.looks: things that go together: {id, name_uz, name_ru, photo, pct, visible, items: [{id, color}]}, each
+// product once. The buyer picks the sizes and takes everything at once. pct (0 = none) is the discount for taking all
+// the things: it works in the cart by itself, whatever sizes and colours are chosen, and goes when one thing is removed.
+export function cleanLooks(list) {
+  const out = [];
+  for (const x of (Array.isArray(list) ? list : []).slice(0, LIMITS.looks)) {
+    if (!x || typeof x !== 'object') continue;
+    const name_uz = str(x.name_uz, 60) || str(x.name_ru, 60);
+    const name_ru = str(x.name_ru, 60) || name_uz;
+    const items = (Array.isArray(x.items) ? x.items : [])
+      .map((i) => ({ id: int(i?.id), color: HEX.test(String(i?.color ?? '')) ? String(i.color).toLowerCase() : null }))
+      .filter((i, k, a) => i.id && a.findIndex((y) => y.id === i.id) === k).slice(0, LIMITS.lookItems);
+    if (!name_uz || items.length < 2) continue;
+    let id = /^[a-z0-9]{1,12}$/.test(String(x.id ?? '')) ? String(x.id) : '';
+    if (!id || out.some((y) => y.id === id)) {
+      let n = out.length + 1;
+      while (out.some((y) => y.id === `l${n}`)) n += 1;
+      id = `l${n}`;
+    }
+    out.push({ id, name_uz, name_ru, photo: HTTPS.test(String(x.photo ?? '')) ? String(x.photo) : '', pct: Math.min(90, int(x.pct)), visible: x.visible !== false, items });
+  }
+  return out;
+}
+export const looksOf = (settings) => (Array.isArray(settings?.looks) ? settings.looks : []).filter((x) => x.visible);
+// The complete looks among the lines of an order and what each takes off. One thing counts for one look only; the
+// look that saves the buyer more goes first.
+export function lookDeals(looks, lines) {
+  const left = new Map();
+  const price = new Map();
+  for (const l of lines) {
+    const id = Number(l.id);
+    left.set(id, (left.get(id) || 0) + l.qty);
+    price.set(id, Math.min(price.get(id) ?? Infinity, l.price));
+  }
+  const out = [];
+  looks.filter((x) => x.pct > 0 && x.items.length && x.items.every((i) => left.has(i.id)))
+    .map((x) => ({ x, off: Math.floor((x.items.reduce((a, i) => a + price.get(i.id), 0) * x.pct) / 100) }))
+    .sort((a, b) => b.off - a.off || (a.x.id < b.x.id ? -1 : 1))
+    .forEach(({ x, off }) => {
+      const n = Math.min(...x.items.map((i) => left.get(i.id)));
+      if (n < 1 || off < 1) return;
+      x.items.forEach((i) => left.set(i.id, left.get(i.id) - n));
+      out.push({ id: x.id, name_uz: x.name_uz, name_ru: x.name_ru, pct: x.pct, items: x.items.map((i) => ({ id: i.id })), n, off: off * n });
+    });
+  return out;
+}
+export const lookOff = (deals) => (deals || []).reduce((a, x) => a + x.off, 0);
+// The things of a look, each in its colour, or null while one of them cannot be bought (storefront and admin only).
+export function lookParts(look, products) {
+  const parts = look.items.map((i) => {
+    const p = products.find((x) => x.id === i.id);
+    if (!p || !available(p)) return null;
+    if (!p.colors?.length) return { p, hex: null };
+    const have = colorsFor(p);
+    const c = i.color ? have.find((x) => x.hex === i.color) : have[0];
+    return c ? { p, hex: c.hex } : null;
+  });
+  return parts.every(Boolean) ? parts : null;
 }
 
 export function paymentsFor(settings) {
@@ -450,14 +513,19 @@ export function buildOrder(products, settings, body, clock = deliveryClock(), pr
   const subtotal = lines.reduce((a, l) => a + l.price * l.qty, 0);
   // The sum of goods the buyer saw. A sale may have ended while the mini app was open.
   if (body.shown !== undefined && Number(body.shown) !== subtotal) throw new Error('stale');
+  const looks = lookDeals(looksOf(settings), lines);
+  const look_discount = lookOff(looks);
+  // The discount for the looks that the buyer saw: the shop may have changed them.
+  if (body.look !== undefined && Number(body.look) !== look_discount) throw new Error('stale');
+  const goods = subtotal - look_discount; // everything below counts from this sum
   const code = cleanCode(c.promo);
   if (code) {
-    const why = promoProblem(promo && promo.code === code ? promo : null, subtotal, clock);
+    const why = promoProblem(promo && promo.code === code ? promo : null, goods, clock);
     if (why) throw new Error(why);
   }
-  const discount = code ? promoDiscount(promo, subtotal) : 0;
-  const delivery_price = deliveryCost(settings, delivery, subtotal - discount, zone?.id);
-  const gift = giftFor(settings, products, subtotal - discount, lines);
+  const discount = code ? promoDiscount(promo, goods) : 0;
+  const delivery_price = deliveryCost(settings, delivery, goods - discount, zone?.id);
+  const gift = giftFor(settings, products, goods - discount, lines);
   // The gift the buyer saw. It may have run out, or the shop may have changed the gifts.
   if (body.gift !== undefined && (body.gift || null) !== (gift?.id || null)) throw new Error('stale');
   return {
@@ -466,8 +534,8 @@ export function buildOrder(products, settings, body, clock = deliveryClock(), pr
     customer_name, phone, delivery, address, comment: str(c.comment, 500), payment,
     delivery_date: withSlot ? c.date : null, delivery_slot: withSlot ? c.slot : '',
     contact_method: c.contact === 'telegram' ? 'telegram' : 'phone', location,
-    items: lines, subtotal, delivery_price, total: subtotal - discount + delivery_price, status: 'new',
-    promo_code: code || null, discount, gift,
+    items: lines, subtotal, delivery_price, total: goods - discount + delivery_price, status: 'new',
+    promo_code: code || null, discount, gift, looks: looks.length ? looks : null, look_discount,
     zone: zoneCopy(zone),
   };
 }
@@ -549,12 +617,25 @@ export function editOrder(o, products, settings, body, promo = null, clock = del
   if (withSlot && !sameTime && !slotOpen(c.date, c.slot, clock)) throw new Error('slot');
 
   const subtotal = items.reduce((a, l) => a + l.price * l.qty, 0);
+  // The looks: the same things keep their discount; otherwise they are counted again, and a look the order already
+  // has keeps its percent even if the shop has changed or removed it.
+  const count = (list) => {
+    const n = {};
+    for (const i of list) n[i.id] = (n[i.id] || 0) + i.qty;
+    return Object.entries(n).map((x) => x.join('×')).sort().join();
+  };
+  const own = o.looks || [];
+  const looks = count(items) === count(o.items) ? own
+    : lookDeals([...own, ...looksOf(settings).filter((x) => !own.some((y) => y.id === x.id))], items);
+  const look_discount = lookOff(looks);
+  const goods = subtotal - look_discount;
+  const before = o.subtotal - (o.look_discount || 0);
   let discount = 0;
-  if (o.promo_code && subtotal === o.subtotal) discount = o.discount;
-  else if (o.promo_code && promo) discount = subtotal < (Number(promo.min_total) || 0) ? 0 : promoDiscount(promo, subtotal);
-  else if (o.promo_code) discount = Math.min(o.discount, Math.floor((o.discount * subtotal) / o.subtotal)); // the code is deleted
-  const sum = subtotal - discount;
-  const sameSum = sum === o.subtotal - o.discount;
+  if (o.promo_code && goods === before) discount = o.discount;
+  else if (o.promo_code && promo) discount = goods < (Number(promo.min_total) || 0) ? 0 : promoDiscount(promo, goods);
+  else if (o.promo_code) discount = Math.min(o.discount, Math.floor((o.discount * goods) / before)); // the code is deleted
+  const sum = goods - discount;
+  const sameSum = sum === before - o.discount;
   const samePlace = delivery === o.delivery && (zone?.id || null) === (old?.id || null);
   const priced = zone ? zonesOf(settings).some((z) => z.id === zone.id) : !zonesOf(settings).length;
   const delivery_price = delivery === 'pickup' ? 0
@@ -567,7 +648,7 @@ export function editOrder(o, products, settings, body, promo = null, clock = del
   return {
     customer_name, phone, delivery, address, location, zone,
     delivery_date: withSlot ? c.date : null, delivery_slot: withSlot ? c.slot : '',
-    items, subtotal, discount, delivery_price, total: sum + delivery_price, gift,
+    items, subtotal, discount, looks: looks.length ? looks : null, look_discount, delivery_price, total: sum + delivery_price, gift,
   };
 }
 // What is different after a change: [] when nothing is, so nobody gets a message about it.
@@ -590,6 +671,38 @@ export function salePrice(regular, pct) {
   return Math.max(1, Math.floor(raw / step) * step);
 }
 export const regularPrice = (p) => (p.old_price > p.price ? p.old_price : p.price);
+
+// ---------- posts in the channel by a schedule ----------
+export const POST_TIMES = ['09:00', '11:00', '13:00', '15:00', '17:00', '19:00', '21:00'];
+// When `count` posts go out: every day from `start` at the chosen times (Tashkent), skipping the moments that have
+// passed and the ones already taken by other posts.
+export function planPosts(count, start, times, taken = [], now = Date.now()) {
+  const day = cleanDay(start);
+  const ts = POST_TIMES.filter((x) => Array.isArray(times) && times.includes(x));
+  if (!day || !ts.length) return [];
+  const minute = (ms) => Math.floor(ms / 60000);
+  const busy = new Set(taken.map((x) => minute(Date.parse(x))));
+  const out = [];
+  for (let d = Date.parse(`${day}T00:00:00+05:00`), i = 0; i < 400 && out.length < count; i += 1, d += 86400000) {
+    for (const x of ts) {
+      const at = d + (Number(x.slice(0, 2)) * 60 + Number(x.slice(3))) * 60000;
+      if (at > now && !busy.has(minute(at)) && out.length < count) out.push(new Date(at).toISOString());
+    }
+  }
+  return out;
+}
+
+// ---------- who gets the news ----------
+// all: every subscriber; bought / never: with and without orders; idle: ordered before, but not for `days`;
+// size: bought a thing of this size. Cancelled orders do not count. The database picks the people (shop_audience).
+export const IDLE_DAYS = [30, 60, 90];
+export function cleanAudience(a) {
+  const kind = String(a?.kind ?? 'all');
+  if (['all', 'bought', 'never'].includes(kind)) return { kind };
+  if (kind === 'idle' && IDLE_DAYS.includes(Number(a.days))) return { kind, days: Number(a.days) };
+  if (kind === 'size' && str(a.size, 12)) return { kind, size: str(a.size, 12) };
+  return null; // never "everyone" by mistake
+}
 
 // ---------- the cart kept on the server for reminders ----------
 export function cleanCart(items) {
