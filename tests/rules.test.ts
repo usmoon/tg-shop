@@ -447,3 +447,29 @@ Deno.test('the team message, the buyer card and the share card show the zone', (
   assertEquals([label('NO.NAME'), label('A.B.C'), label('Shop & Co.'), label('MOSA')], ['NO.\u2060NAME', 'A.\u2060B.\u2060C', 'Shop &amp; Co.', 'MOSA']);
   assert(!(srv as Any).shareCaption({ ...bag, old_price: 40000 }, 'uz', '').includes('<s>'), 'an old price below the price is not shown');
 });
+
+Deno.test('an order cancelled by the buyer: the message to the team and the order text', () => {
+  const o = {
+    id: 1004, status: 'canceled', canceled_by: 'buyer', paid: false, customer_name: 'Ali <b>', tg_username: 'ali', tg_user_id: 7,
+    phone: '+998901234567', contact_method: 'phone', delivery: 'pickup', address: '', location: null, payment: 'cash', comment: '',
+    courier: null, subtotal: 200000, discount: 0, delivery_price: 0, total: 200000,
+    items: [{ name_uz: 'Ko‘ylak', name_ru: 'Рубашка', size: 'M', qty: 2, price: 100000, tracked: true }],
+  };
+  assertEquals((srv as Any).canceledText(o, 'ru'),
+    '✖️ <b>Покупатель отменил заказ №1004</b>\n👤 Ali &lt;b&gt; · @ali · #u7\n• Рубашка — M × 2\n<b>Итого: 200 000 сум</b>\n📦 Товары вернулись на склад');
+  assert(!(srv as Any).canceledText({ ...o, items: [{ ...o.items[0], tracked: false }] }, 'uz').includes('omborga'), 'nothing to return without stock');
+  assert(srv.orderText(o, 'ru').includes('Отменён (покупателем)'));
+  assert(!srv.orderText({ ...o, canceled_by: null }, 'ru').includes('покупателем'), 'cancelled by the shop');
+});
+
+Deno.test('products people look at but do not buy, and the first thing to check', () => {
+  const x = (viewers: number, carted: number, buyers: number) => ({ viewers, carted, buyers });
+  assertEquals([x(9, 0, 0), x(10, 0, 0), x(40, 5, 1), x(60, 5, 1)].map(web.isWeak), [false, true, false, true]);
+  const full = { ...shirt, stock: { '#111111|M': 2, '#111111|L': 0, '#eeeeee|M': 0, '#eeeeee|L': 1 } };
+  assertEquals(web.weakReason({ ...shirt, stock: {} }, x(10, 0, 0)), ['out']);
+  assertEquals(web.weakReason(shirt, x(10, 0, 0)), ['sizes', 'L']);
+  assertEquals(web.weakReason(full, x(10, 2, 0)), ['cart']);
+  assertEquals(web.weakReason({ ...full, photos: ['https://x/1.jpg'] }, x(10, 1, 0)), ['photos']);
+  assertEquals(web.weakReason(full, x(10, 1, 0)), ['price']);
+  assertEquals(web.weakReason({ ...bag, photos: ['a', 'b'] }, x(10, 0, 0)), ['price'], 'a product without sizes');
+});

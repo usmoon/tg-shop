@@ -344,3 +344,79 @@ Deno.test('an order keeps its delivery zone; a zone with a term has no delivery 
   assertEquals(plain.order.zone, null);
   assertEquals(plain.order.delivery_slot, '10:00 – 14:00');
 });
+
+Deno.test('a buyer cancels only their own new, unpaid order; stock and promo code go back once', async () => {
+  const db = await freshDb();
+  const p = await product(db, {});
+  await db.exec(`insert into public.promos (code, kind, value) values ('TEN', 'percent', 10)`);
+  const a = (await rpc(db, 'shop_place_order', order(7, [line(p, '#111111|M', 2)], { promo_code: 'TEN', discount: 10000, total: 90000 }))).order;
+  assertEquals((await stockOf(db, p.id))['#111111|M'], 0);
+  await assertRejects(() => rpc(db, 'shop_cancel_by_buyer', a.id, 8), Error, 'not_found');
+  const r = await rpc(db, 'shop_cancel_by_buyer', a.id, 7);
+  assertEquals([r.changed, r.order.status, r.order.canceled_by, r.order.stock_returned], [true, 'canceled', 'buyer', true]);
+  assertEquals((await stockOf(db, p.id))['#111111|M'], 2);
+  assertEquals((await one(db, `select used from public.promos where code = 'TEN'`)).used, 0);
+  const again = await rpc(db, 'shop_cancel_by_buyer', a.id, 7);
+  assertEquals(again.changed, false, 'a second tap changes nothing');
+  assertEquals((await stockOf(db, p.id))['#111111|M'], 2);
+  await assertRejects(() => rpc(db, 'shop_set_status', a.id, 'new', 'accepted'), Error, 'stale');
+
+  const b = (await rpc(db, 'shop_place_order', order(7, [line(p, '#111111|M')]))).order;
+  await rpc(db, 'shop_set_status', b.id, 'new', 'accepted');
+  await assertRejects(() => rpc(db, 'shop_cancel_by_buyer', b.id, 7), Error, 'confirmed');
+  const c = (await rpc(db, 'shop_place_order', order(7, [line(p, '#111111|L')]))).order;
+  await db.query('update public.orders set paid = true where id = $1', [c.id]);
+  await assertRejects(() => rpc(db, 'shop_cancel_by_buyer', c.id, 7), Error, 'paid_order');
+  assertEquals(await stockOf(db, p.id), { '#111111|M': 1, '#111111|L': 0 });
+  const d = (await rpc(db, 'shop_set_status', b.id, 'accepted', 'canceled')).order;
+  assertEquals(d.canceled_by, null, 'cancelled by the shop');
+});
+
+Deno.test('product views: people are counted once, without their ids; the team and old orders are left out', async () => {
+  const db = await freshDb();
+  const p = await product(db, { stock: { '#111111|M': 50, '#111111|L': 50 } });
+  const q = await product(db, {});
+  const hidden = await product(db, { visible: false });
+  const empty = await rpc(db, 'shop_view_stats', null, '{}');
+  assertEquals([empty.viewers, empty.items, empty.since], [0, [], null]);
+  // An order made before the first view must not look like "everyone bought".
+  const old = (await rpc(db, 'shop_place_order', order(50, [line(q, '#111111|M')]))).order;
+  await db.query(`update public.orders set created_at = now() - interval '5 days' where id = $1`, [old.id]);
+
+  assertEquals(await rpc(db, 'shop_add_views', 1, `{${p.id},${q.id},${hidden.id},99999}`, '{}'), 2, 'only products on sale');
+  await rpc(db, 'shop_add_views', 1, `{${p.id}}`, `{${p.id}}`);
+  await rpc(db, 'shop_add_views', 1, `{${p.id}}`, '{}'); // the cart mark stays
+  await rpc(db, 'shop_add_views', 2, `{${p.id}}`, null);
+  await rpc(db, 'shop_add_views', 3, null, `{${p.id}}`);
+  assertEquals((await one(db, 'select count(*)::int as n from public.product_views')).n, 4);
+  const viewers = (await db.query('select viewer from public.product_views')).rows.map((r: any) => r.viewer);
+  assert(viewers.every((v: string) => /^[0-9a-f]{16}$/.test(v)), 'no Telegram ids');
+
+  await rpc(db, 'shop_place_order', order(3, [line(p, '#111111|M')]));
+  await rpc(db, 'shop_place_order', order(4, [line(p, '#111111|L')])); // bought without a recorded view
+  await rpc(db, 'shop_place_order', order(900, [line(p, '#111111|M')])); // the owner's test order
+  const c = (await rpc(db, 'shop_place_order', order(2, [line(p, '#111111|M')]))).order;
+  await rpc(db, 'shop_cancel_by_buyer', c.id, 2);
+  const s = await rpc(db, 'shop_view_stats', null, '{900}');
+  assertEquals([s.viewers, s.carted, s.buyers], [4, 3, 2]);
+  assertEquals(s.items, [
+    { id: p.id, viewers: 4, carted: 3, buyers: 2 },
+    { id: q.id, viewers: 1, carted: 0, buyers: 0 },
+  ]);
+
+  // Another day of the same person is not another person; a period starts at its own day.
+  await db.query(`insert into public.product_views select product_id, viewer, day - 3, false from public.product_views where product_id = $1`, [q.id]);
+  assertEquals((await rpc(db, 'shop_view_stats', null, '{900}')).items[1], { id: q.id, viewers: 1, carted: 0, buyers: 0 });
+  const today = (await one(db, `select (now() at time zone 'Asia/Tashkent')::date::text as d`)).d;
+  assertEquals((await rpc(db, 'shop_view_stats', new Date().toISOString(), '{}')).since, today);
+});
+
+Deno.test('cancel and view functions are closed to the public key', async () => {
+  const db = await freshDb();
+  await db.exec('set role anon');
+  await assertRejects(() => db.query('select * from public.product_views'), Error, 'permission denied');
+  await assertRejects(() => rpc(db, 'shop_cancel_by_buyer', 1, 1), Error, 'permission denied');
+  await assertRejects(() => rpc(db, 'shop_add_views', 1, '{1}', '{}'), Error, 'permission denied');
+  await assertRejects(() => rpc(db, 'shop_view_stats', null, '{}'), Error, 'permission denied');
+  await assertRejects(() => rpc(db, 'shop_viewer', 1), Error, 'permission denied');
+});

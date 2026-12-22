@@ -53,6 +53,21 @@ export function totalStock(p) {
 }
 export const available = (p) => !!p?.visible && totalStock(p) > 0;
 
+// ---------- product views (the owner's report) ----------
+// "People look but do not buy": enough people to judge by, and fewer than 2 in 100 of them bought.
+export const WEAK_VIEWERS = 10;
+export const isWeak = (x) => x.viewers >= WEAK_VIEWERS && x.buyers / x.viewers < 0.02;
+// The first thing to check, from what the shop knows about the product: [code, detail].
+export function weakReason(p, x) {
+  if (totalStock(p) < 1) return ['out'];
+  const hexes = p.colors?.length ? p.colors.map((c) => c.hex) : [null];
+  const gone = p.track_stock ? (p.sizes || []).filter((z) => !hexes.some((hex) => variantQty(p, hex, z) > 0)) : [];
+  if (gone.length) return ['sizes', gone.join(', ')];
+  if (x.carted / x.viewers >= 0.2) return ['cart'];
+  if ((p.photos || []).length < 2) return ['photos'];
+  return ['price'];
+}
+
 // Photos of a colour: its own list, or one photo per colour by position (older products), or all photos.
 export function photosFor(p, hex) {
   const c = p?.colors?.find((x) => x.hex === hex);

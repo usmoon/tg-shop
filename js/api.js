@@ -40,12 +40,14 @@ export async function boughtTogether() {
   return (await r.json()) || {};
 }
 
-export async function call(action, payload = {}) {
+// keepalive: the request goes out even if the mini app is being closed.
+export async function call(action, payload = {}, keepalive = false) {
   if (isDemo) return demoCall(action, payload);
   const r = await fetch(`${base()}/functions/v1/${CONFIG.FUNCTION}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action, initData: initData(), ...payload }),
+    keepalive,
   });
   let j = {};
   try { j = await r.json(); } catch { /* non-JSON error page */ }

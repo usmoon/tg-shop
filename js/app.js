@@ -52,6 +52,7 @@ const S = {
   news: null, // news from the bot: on / off (null until known)
   bt: null, // bought together: { product id: [ids] }
   rate: {}, // rating drafts by order id: { n, text }
+  canceling: null, // the order being cancelled
 };
 
 // ---------- helpers ----------
@@ -81,6 +82,7 @@ function errText(e) {
     in_stock: 'waitInStock', news_limit: 'newsLimit', news_busy: 'newsBusy', news_text: 'newsText', news_test: 'newsTestFail',
     promo_code: 'promoCodeErr', promo_value: 'promoValueErr', promo_exists: 'promoExists', export_send: 'exportFail',
     demo_export: 'demoExport', digest_send: 'digestFail', demo_digest: 'demoDigest', zone: 'needZone',
+    confirmed: 'cancelLate', paid_order: 'cancelPaid',
   };
   if (m === 'auth') return TG.inTg ? t('sessionOld') : t('openInTg');
   if (known[m]) return t(known[m]);
@@ -133,6 +135,28 @@ function cartLines() {
 const cartCount = () => cartLines().reduce((a, l) => a + (l.ok ? l.qty : 0), 0);
 const subtotal = () => cartLines().reduce((a, l) => a + l.sum, 0);
 
+// ---------- views ----------
+// Products this person opened or put in the cart, for the owner's report: each once per visit, sent in batches.
+const seen = { views: new Set(), carts: new Set(), done: new Set(), timer: 0 };
+function track(kind, id) {
+  const key = `${kind}:${id}`;
+  if (api.isDemo || !TG.user() || seen.done.has(key)) return;
+  seen.done.add(key);
+  seen[kind].add(id);
+  clearTimeout(seen.timer);
+  seen.timer = setTimeout(sendSeen, 4000);
+}
+function sendSeen() {
+  clearTimeout(seen.timer);
+  if (!seen.views.size && !seen.carts.size) return;
+  const batch = { views: [...seen.views], carts: [...seen.carts] };
+  seen.views.clear();
+  seen.carts.clear();
+  api.call('seen', batch, true).catch(() => {});
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) sendSeen(); });
+window.addEventListener('pagehide', sendSeen);
+
 function putInCart(p, size, color) {
   const key = [p.id, size || '', color || ''].join('|');
   const ex = S.cart.find((i) => i.key === key);
@@ -143,6 +167,7 @@ function putInCart(p, size, color) {
   else S.cart.push({ key, id: p.id, size, color, qty: 1 });
   saveCart();
   dropNonce();
+  track('carts', p.id);
   return true;
 }
 
@@ -681,6 +706,7 @@ function openProduct(id) {
   const old = sheetEl.querySelector('.sheet');
   if (old) { old.scrollTop = 0; old.querySelectorAll('details').forEach((d) => { d.open = false; }); }
   S.sheet = { id: p.id, fresh: !S.sheet };
+  track('views', p.id);
   renderSheet();
   syncChrome();
 }
@@ -1192,6 +1218,7 @@ function orderCard(o) {
       ${rows ? `<div class="ocard-meta">${rows}</div>` : ''}
       ${courier}
       <div class="ocard-total">${o.discount ? `<small>${t('discount')} ${esc(o.promo_code || '')}: −${money(o.discount)}</small>` : ''}${money(o.total)}</div>
+      ${o.status === 'new' && !o.paid ? `<button class="link-btn ocard-cancel" data-act="order-cancel" data-id="${o.id}"${S.canceling === o.id ? ' disabled' : ''}>${t(S.canceling === o.id ? 'canceling' : 'cancelMine')}</button>` : ''}
       ${rate}
     </div>`;
 }
@@ -1234,6 +1261,27 @@ async function loadMyOrders() {
   try { S.myOrders = (await api.call('my_orders')).orders || []; } catch (e) { S.myOrders = { error: errText(e) }; }
   if (cur().name === 'profile') render();
 }
+// The buyer changes their mind before the shop has confirmed the order.
+A['order-cancel'] = async (d) => {
+  const id = Number(d.id);
+  if (S.canceling || !(await TG.confirmBox(t('cancelMineConfirm', id)))) return;
+  S.canceling = id;
+  render();
+  try {
+    const r = await api.call('cancel', { id });
+    const o = Array.isArray(S.myOrders) && S.myOrders.find((x) => x.id === id);
+    if (o) o.status = r.status;
+    TG.haptic.ok();
+    toast(t('canceledMine', id));
+    loadCatalog().then(() => { if (cur().name === 'profile') render(); }).catch(() => {}); // the goods are back in stock
+  } catch (e) {
+    TG.haptic.err();
+    toast(errText(e));
+    if (['confirmed', 'paid_order', 'not_found'].includes(e.message)) loadMyOrders();
+  }
+  S.canceling = null;
+  if (cur().name === 'profile') render();
+};
 A['orders-reload'] = () => { S.myOrders = null; render(); loadMyOrders(); };
 A.news = async () => {
   const on = !S.news;

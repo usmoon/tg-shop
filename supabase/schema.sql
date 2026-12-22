@@ -576,3 +576,96 @@ grant execute on function public.shop_claim_digest(text) to service_role;
 -- (name, price, "free from" sum, a day and time to choose or a term in days); an order keeps a copy
 -- of the zone it was placed for, so a later change of the zones does not change old orders.
 alter table public.orders add column if not exists zone jsonb;  -- {id, name_uz, name_ru, slots, days_min, days_max}
+
+-- ============================================================================================
+-- v6 (safe to run again): the buyer cancels an order nobody has confirmed yet; product views.
+alter table public.orders add column if not exists canceled_by text;  -- 'buyer' when the buyer cancelled it
+
+-- Only the buyer's own order, only while it is new and unpaid. The stock and the promo code go back
+-- in the same transaction (shop_set_status), so a tap made while the shop accepts the order cannot slip through.
+create or replace function public.shop_cancel_by_buyer(p_id bigint, p_user bigint) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare o public.orders;
+begin
+  select * into o from public.orders where id = p_id and tg_user_id = p_user for update;
+  if not found then raise exception 'not_found'; end if;
+  if o.status = 'canceled' then return jsonb_build_object('order', to_jsonb(o), 'changed', false); end if;
+  if o.status <> 'new' then raise exception 'confirmed'; end if;
+  if o.paid then raise exception 'paid_order'; end if;
+  perform public.shop_set_status(p_id, 'new', 'canceled');
+  update public.orders set canceled_by = 'buyer' where id = p_id returning * into o;
+  return jsonb_build_object('order', to_jsonb(o), 'changed', true);
+end $$;
+
+-- Who opened a product and who put it in the cart, one row per person and day. The person is a salted
+-- hash, not a Telegram id: enough to count different people. Rows older than 90 days are deleted.
+create table if not exists public.product_views (
+  product_id bigint not null references public.products (id) on delete cascade,
+  viewer text not null,
+  day date not null,
+  carted boolean not null default false,
+  primary key (product_id, viewer, day)
+);
+create index if not exists product_views_day_idx on public.product_views (day);
+alter table public.product_views enable row level security;
+grant all on public.product_views to service_role;
+insert into public.shop_kv (key, value)
+values ('view_salt', replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''))
+on conflict (key) do nothing;
+
+create or replace function public.shop_viewer(p_user bigint) returns text
+language sql stable security definer set search_path = public as $$
+  select left(md5(p_user::text || ':' || (select value from public.shop_kv where key = 'view_salt')), 16);
+$$;
+
+create or replace function public.shop_add_views(p_user bigint, p_views bigint[], p_carts bigint[]) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  insert into public.product_views as v (product_id, viewer, day, carted)
+    select id, public.shop_viewer(p_user), (now() at time zone 'Asia/Tashkent')::date, id = any (coalesce(p_carts, '{}'))
+      from public.products where visible and id = any (coalesce(p_views, '{}') || coalesce(p_carts, '{}'))
+    on conflict (product_id, viewer, day) do update set carted = v.carted or excluded.carted;
+  get diagnostics n = row_count;
+  return n;
+end $$;
+
+-- Looked → put in the cart → bought, in people, for each product. It starts no earlier than the first
+-- recorded view (older orders have no views to compare with). Whoever bought is counted as having looked.
+-- p_team: the owners and managers; their own orders are left out, like their views.
+create or replace function public.shop_view_stats(p_since timestamptz, p_team bigint[] default '{}') returns jsonb
+language sql stable security definer set search_path = public as $$
+  with d as (
+    select case when min(day) is null then null else
+      greatest(min(day), (now() at time zone 'Asia/Tashkent')::date - 89, (p_since at time zone 'Asia/Tashkent')::date) end as day
+      from public.product_views),
+  bought as (
+    select distinct (i->>'id')::bigint as id, o.tg_user_id
+      from d, public.orders o, jsonb_array_elements(o.items) i
+     where o.status <> 'canceled' and (o.created_at at time zone 'Asia/Tashkent')::date >= d.day
+       and not (o.tg_user_id = any (coalesce(p_team, '{}')))),
+  p as (
+    select x.id, x.viewer, bool_or(x.carted) as carted, bool_or(x.bought) as bought
+      from (select v.product_id as id, v.viewer, v.carted, false as bought from public.product_views v, d where v.day >= d.day
+            union all
+            select id, public.shop_viewer(tg_user_id), true, true from bought) x
+     where exists (select 1 from public.products q where q.id = x.id)
+     group by x.id, x.viewer)
+  select jsonb_build_object(
+    'since', (select day from d),
+    'viewers', (select count(distinct viewer) from p),
+    'carted', (select count(distinct viewer) from p where carted),
+    'buyers', (select count(distinct viewer) from p where bought),
+    'items', (select coalesce(jsonb_agg(t order by t.viewers desc, t.id), '[]'::jsonb) from (
+      select id, count(*) as viewers, count(*) filter (where carted) as carted, count(*) filter (where bought) as buyers
+        from p group by id order by count(*) desc, id limit 300) t));
+$$;
+
+revoke all on function public.shop_cancel_by_buyer(bigint, bigint) from public, anon, authenticated;
+revoke all on function public.shop_viewer(bigint) from public, anon, authenticated;
+revoke all on function public.shop_add_views(bigint, bigint[], bigint[]) from public, anon, authenticated;
+revoke all on function public.shop_view_stats(timestamptz, bigint[]) from public, anon, authenticated;
+grant execute on function public.shop_cancel_by_buyer(bigint, bigint) to service_role;
+grant execute on function public.shop_viewer(bigint) to service_role;
+grant execute on function public.shop_add_views(bigint, bigint[], bigint[]) to service_role;
+grant execute on function public.shop_view_stats(timestamptz, bigint[]) to service_role;

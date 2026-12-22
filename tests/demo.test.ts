@@ -55,3 +55,21 @@ Deno.test('demo: promo codes, ratings, back in stock, report', async () => {
   await assertRejects(() => demoCall('admin.export', {}), Error, 'demo_export');
   assertEquals((await demoCall('bought_together'))[p.id], undefined); // one product per order so far
 });
+
+Deno.test('demo: the buyer cancels a new order, the stock goes back; the report has views', async () => {
+  const p = (await demoCatalog()).products.find((x: { track_stock: boolean; sizes: string[] }) => x.track_stock && x.sizes.length);
+  const key = variantKeys(p).find((k: string) => variantQty(p, k.split('|')[0] || null, k.split('|')[1] || null) >= 1)!;
+  const [color, size] = key.split('|');
+  const make = () => demoCall('order', { items: [{ id: p.id, size: size || null, color: color || null, qty: 1 }], lang: 'ru', nonce: crypto.randomUUID(), customer: customer() });
+  const stock = async () => (await demoCatalog()).products.find((x: { id: number }) => x.id === p.id).stock[key];
+  const before = await stock();
+  const o = await make();
+  assertEquals(await stock(), before - 1);
+  assertEquals((await demoCall('cancel', { id: o.id })).status, 'canceled');
+  assertEquals(await stock(), before);
+  const b = await make();
+  await demoCall('admin.set_status', { id: b.id, status: 'accepted' });
+  await assertRejects(() => demoCall('cancel', { id: b.id }), Error, 'confirmed');
+  const { views } = await demoCall('admin.report', { period: '30d' });
+  assert(views.viewers > 0 && views.items.length > 3);
+});

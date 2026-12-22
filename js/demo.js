@@ -330,6 +330,21 @@ function boughtTogether(d) {
   return out;
 }
 
+// Sample product views: the live shop counts real buyers, the demo has only you.
+const DEMO_VIEWS = [[64, 9, 3], [48, 14, 0], [37, 2, 0], [26, 5, 2], [19, 1, 0], [12, 3, 1], [7, 1, 0]];
+function viewStats(d, period) {
+  const k = { today: 0.15, '7d': 0.6 }[period] || 1;
+  const n = (x) => Math.round(x * k);
+  const items = d.products.slice(0, DEMO_VIEWS.length)
+    .map((p, i) => ({ id: p.id, viewers: n(DEMO_VIEWS[i][0]), carted: n(DEMO_VIEWS[i][1]), buyers: n(DEMO_VIEWS[i][2]) }))
+    .filter((x) => x.viewers);
+  const back = { today: 0, '7d': 6 }[period] ?? 29;
+  return {
+    since: new Date(Date.now() + 5 * 3600000 - back * 86400000).toISOString().slice(0, 10),
+    viewers: n(118), carted: n(29), buyers: n(6), items,
+  };
+}
+
 function report(d, period) {
   const day = 86400000;
   const midnight = Date.parse(`${new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10)}T00:00:00+05:00`);
@@ -373,6 +388,15 @@ export async function demoCall(action, b) {
     }
     case 'cart':
       return { ok: true };
+    case 'cancel': {
+      const o = orderBy(d, b.id);
+      if (o.tg_user_id !== me.id) fail('not_found');
+      if (o.status !== 'new' && o.status !== 'canceled') fail('confirmed');
+      if (o.status === 'new' && o.paid) fail('paid_order');
+      if (o.status === 'new') { setStatus(d, { id: o.id, status: 'canceled' }); o.canceled_by = 'buyer'; }
+      persist();
+      return { id: o.id, status: o.status };
+    }
     case 'news':
       d.news = b.on === true;
       persist();
@@ -534,7 +558,7 @@ export async function demoCall(action, b) {
       persist();
       return { ok: true };
     case 'admin.report':
-      return { report: report(d, b.period) };
+      return { report: report(d, b.period), views: viewStats(d, b.period) };
     case 'admin.delete_product':
       d.products = d.products.filter((x) => x.id !== Number(b.id));
       persist();

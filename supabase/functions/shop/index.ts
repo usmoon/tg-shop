@@ -16,8 +16,8 @@
 //   WEBAPP_URL          https address of the mini app (GitHub Pages)
 //   APP_LINK            optional, e.g. https://t.me/MyShopBot/shop — default https://t.me/<bot> (Main Mini App)
 // "Verify JWT" must be OFF for this function (Telegram does not send a JWT).
-// The database needs supabase/schema.sql (v5): stock, order functions, staff, promo codes, buyers, news,
-// favourites for lower prices, the morning summary, delivery zones.
+// The database needs supabase/schema.sql (v6): stock, order functions, staff, promo codes, buyers, news,
+// favourites for lower prices, the morning summary, delivery zones, cancelling by the buyer, product views.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
@@ -93,6 +93,10 @@ const TX = {
       canceled: (id: number) => `✖️ Buyurtma №${id} bekor qilindi. Savollar bo‘lsa, shu yerga yozing.`,
       new: (id: number) => `Buyurtma №${id}: yangi`,
     },
+    buyerCanceled: (id: number) => `✖️ Siz №${id} buyurtmani bekor qildingiz. Fikringiz o‘zgarsa, do‘konda yangisini rasmiylashtiring.`,
+    teamCanceled: (id: number) => `✖️ <b>Xaridor №${id} buyurtmani bekor qildi</b>`,
+    byBuyer: 'xaridor tomonidan',
+    stockBack: '📦 Mahsulotlar omborga qaytdi',
     buyerCourier: (name: string, phone: string) => `\nKuryer · ${name}\n📞 ${phone}`,
     buyerPaid: (id: number, total: string) => `✅ Buyurtma №${id} uchun to‘lov tasdiqlandi.\nQabul qilindi — ${total}. Rahmat!`,
     welcome: (shop: string) =>
@@ -181,6 +185,10 @@ const TX = {
       canceled: (id: number) => `✖️ Заказ №${id} отменён. Если есть вопросы — напишите сюда.`,
       new: (id: number) => `Заказ №${id}: новый`,
     },
+    buyerCanceled: (id: number) => `✖️ Вы отменили заказ №${id}. Если передумаете, оформите новый в магазине.`,
+    teamCanceled: (id: number) => `✖️ <b>Покупатель отменил заказ №${id}</b>`,
+    byBuyer: 'покупателем',
+    stockBack: '📦 Товары вернулись на склад',
     buyerCourier: (name: string, phone: string) => `\nКурьер · ${name}\n📞 ${phone}`,
     buyerPaid: (id: number, total: string) => `✅ Оплата заказа №${id} подтверждена.\nПолучили ${total}. Спасибо!`,
     welcome: (shop: string) =>
@@ -668,12 +676,12 @@ async function teamTargets(s: Row): Promise<(number | string)[]> {
 }
 
 // Database functions raise short codes (unavailable, stale, closed…) — pass them to the mini app.
-const DB_CODES = ['unavailable', 'stale', 'too_many_open', 'closed', 'bad_status', 'not_found', 'bad_amount', 'promo', 'promo_used', 'promo_min'];
+const DB_CODES = ['unavailable', 'stale', 'too_many_open', 'closed', 'bad_status', 'not_found', 'bad_amount', 'promo', 'promo_used', 'promo_min', 'confirmed', 'paid_order'];
 async function rpc(fn: string, args: Row): Promise<Row> {
   const { data, error } = await db.rpc(fn, args);
   if (error) {
     const code = DB_CODES.find((c) => error.message === c);
-    if (code) throw new Fail(code, code === 'not_found' ? 404 : code === 'stale' || code === 'closed' ? 409 : 400);
+    if (code) throw new Fail(code, code === 'not_found' ? 404 : ['stale', 'closed', 'confirmed', 'paid_order'].includes(code) ? 409 : 400);
     throw new Error(error.message);
   }
   return data as Row;
@@ -714,7 +722,7 @@ export function orderText(o: Row, l: Lang, fresh = false) {
   const st = T.st[o.status as keyof typeof T.st] ?? o.status;
   return [
     fresh ? T.newOrder(o.id) : T.order(o.id),
-    `<i>${T.status}: ${st}</i> · ${o.paid ? T.paid : T.unpaid}`,
+    `<i>${T.status}: ${st}${o.canceled_by === 'buyer' ? ` (${T.byBuyer})` : ''}</i> · ${o.paid ? T.paid : T.unpaid}`,
     '',
     `👤 ${who}`,
     `📞 ${h(o.phone)}`,
@@ -751,6 +759,26 @@ async function statusKeyboard(o: Row, l: Lang, chatId: number | string) {
   return { inline_keyboard: rows };
 }
 
+// The buyer cancelled the order: a new message to the team, as a reply to the message about this order.
+export function canceledText(o: Row, l: Lang) {
+  const T = tx(l);
+  const items = o.items as Row[];
+  return [
+    T.teamCanceled(o.id),
+    `👤 ${whoOf(o)}`,
+    ...items.map((i) => `• ${h(pick(i, 'name', l))}${i.size ? ` — ${h(i.size)}` : ''} × ${i.qty}`),
+    `<b>${T.total}: ${fmt(o.total)} ${T.cur}</b>`,
+    items.some((i) => i.tracked) ? T.stockBack : '',
+  ].filter(Boolean).join('\n');
+}
+async function notifyTeamCanceled(o: Row, s: Row) {
+  const text = canceledText(o, s.admin_lang === 'ru' ? 'ru' : 'uz');
+  for (const chat_id of await teamTargets(s)) {
+    const m = ((o.admin_msgs ?? []) as Row[]).find((x) => String(x.chat_id) === String(chat_id));
+    await send(chat_id, text, m ? { reply_parameters: { message_id: m.message_id, allow_sending_without_reply: true } } : {}, 3);
+  }
+}
+
 async function notifyTeamNew(o: Row, s: Row) {
   const l: Lang = s.admin_lang === 'ru' ? 'ru' : 'uz';
   const msgs: Row[] = [];
@@ -775,6 +803,7 @@ async function refreshTeamMessages(o: Row, s: Row) {
 
 function buyerStatusText(o: Row) {
   const T = tx(o.lang);
+  if (o.status === 'canceled' && o.canceled_by === 'buyer') return T.buyerCanceled(o.id);
   const fn = T.buyerStatus[o.status as keyof typeof T.buyerStatus];
   let text = fn ? fn(o.id) : '';
   if (o.status === 'shipping' && o.courier) text += T.buyerCourier(h(o.courier.name), h(o.courier.phone));
@@ -1061,6 +1090,8 @@ async function maybeDigest() {
 async function runCron() {
   const digest = await maybeDigest().catch((e) => { console.error('digest', e); return false; });
   const reminded = await remindCarts();
+  // Product views are kept for 90 days.
+  await db.from('product_views').delete().lt('day', new Date(Date.now() + 5 * 3600e3 - 90 * 86400e3).toISOString().slice(0, 10));
   await runBroadcasts(90000);
   return { reminded, digest };
 }
@@ -1227,17 +1258,27 @@ async function removePhotos(urls: string[]) {
 async function changeStatus(id: number, from: string | null, to: string, courier: Row | null) {
   if (!STATUSES.includes(to)) throw new Fail('bad_status');
   const r = await rpc('shop_set_status', { p_id: id, p_from: from, p_to: to, p_courier: courier });
-  let o = r.order as Row;
+  return { order: r.changed ? await afterStatus(r.order, await getSettings()) : r.order, changed: !!r.changed };
+}
+// The status has changed in the database: update the team's messages, tell the buyer, and look at the
+// goods that came back (someone may be waiting for them).
+async function afterStatus(o: Row, s: Row): Promise<Row> {
+  await refreshTeamMessages(o, s);
+  const notice = await notifyBuyerStatus(o);
+  if (o.status === 'canceled') {
+    for (const pid of new Set((o.items as Row[]).filter((i) => i.tracked).map((i) => Number(i.id)))) later(productChanged(pid));
+  }
+  return notice ? { ...o, status_notice: notice } : o;
+}
+// The buyer cancels their own order while nobody has confirmed it (the database checks both).
+async function cancelByBuyer(id: number, uid: number) {
+  const r = await rpc('shop_cancel_by_buyer', { p_id: id, p_user: uid });
   if (r.changed) {
     const s = await getSettings();
-    await refreshTeamMessages(o, s);
-    const notice = await notifyBuyerStatus(o);
-    if (notice) o = { ...o, status_notice: notice };
-    if (o.status === 'canceled') {
-      for (const pid of new Set((o.items as Row[]).filter((i) => i.tracked).map((i) => Number(i.id)))) later(productChanged(pid));
-    }
+    await notifyTeamCanceled(r.order, s);
+    await afterStatus(r.order, s);
   }
-  return { order: o, changed: !!r.changed };
+  return { id: r.order.id, status: r.order.status };
 }
 
 // ---------------------------------------------------------------- bot updates
@@ -1479,6 +1520,16 @@ async function onAction(user: Row, age: number, b: Row) {
     return { orders: data };
   }
 
+  if (action === 'cancel') return await cancelByBuyer(Math.floor(Number(b.id)) || 0, user.id);
+
+  // Products the buyer opened or put in the cart, for the owner's report. The team's own visits do not count.
+  if (action === 'seen') {
+    const views = cleanFavs(b.views);
+    const carts = cleanFavs(b.carts);
+    if (role || !(views.length + carts.length)) return { counted: 0 };
+    return { counted: await rpc('shop_add_views', { p_user: user.id, p_views: views, p_carts: carts }) };
+  }
+
   if (!action.startsWith('admin.')) throw new Fail('unknown_action');
   if (!role) throw new Fail('forbidden', 403);
   if (age > ADMIN_SESSION) throw new Fail('auth', 401);
@@ -1626,8 +1677,12 @@ async function onAction(user: Row, age: number, b: Row) {
       if (error) throw error;
       return { ok: true };
     }
-    case 'admin.report':
-      return { report: await rpc('shop_report', { p_since: periodSince(b.period) }) };
+    case 'admin.report': {
+      const p_since = periodSince(b.period);
+      const p_team = [...ADMIN_IDS.map(Number), ...(await managerIds())];
+      const [report, views] = await Promise.all([rpc('shop_report', { p_since }), rpc('shop_view_stats', { p_since, p_team })]);
+      return { report, views };
+    }
     case 'admin.export': {
       const l: Lang = b.lang === 'ru' ? 'ru' : 'uz';
       const period = ['today', '7d', '30d'].includes(b.period) ? b.period : 'all';

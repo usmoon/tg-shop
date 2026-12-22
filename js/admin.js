@@ -7,6 +7,7 @@ import * as api from './api.js';
 import { icon } from './icons.js';
 import {
   cleanCourier, totalStock, variantKeys, vkey, photosFor, LIMITS, STATUSES, parseSizeChart, REMIND_HOURS, cleanCode, DIGEST_HOURS, LOW_STOCK,
+  isWeak, weakReason, WEAK_VIEWERS,
 } from './shared.js';
 
 const QUICK_COLORS = [
@@ -307,7 +308,7 @@ export function installAdmin(ctx) {
           <span class="stars">${'★'.repeat(o.rating)}<i>${'★'.repeat(5 - o.rating)}</i></span>${o.rating_comment ? `<p>«${esc(o.rating_comment)}»</p>` : ''}</div></div>` : ''}
         <div class="sec-h">${t('setStatus')}</div>
         ${canceled
-          ? `<div class="sec"><div class="kv"><span>${t('closedHint')}</span></div></div>`
+          ? `<div class="sec">${o.canceled_by === 'buyer' ? `<div class="kv"><span><b>${t('canceledByBuyer')}</b></span></div>` : ''}<div class="kv"><span>${t('closedHint')}</span></div></div>`
           : `<div class="sec"><div class="st-btns">${STATUSES.map((s) =>
               `<button class="${s === o.status ? 'on' : ''}${s === 'canceled' ? ' cancel' : ''}" data-act="adm-status" data-id="${o.id}" data-v="${s}">${t(`st_${s}`)}</button>`).join('')}</div></div>`}`;
     },
@@ -930,14 +931,14 @@ export function installAdmin(ctx) {
     const seq = ++reportSeq;
     S.adm.report = null;
     try {
-      const { report } = await api.call('admin.report', { period: S.adm.period });
-      if (seq === reportSeq) S.adm.report = report;
+      const { report, views } = await api.call('admin.report', { period: S.adm.period });
+      if (seq === reportSeq) { S.adm.report = report; S.adm.views = views; }
     } catch (e) {
       if (seq === reportSeq) S.adm.report = { error: errText(e) };
     }
     if (cur().name === 'admin' && S.adm.tab === 'report') render();
   }
-  TAB_HTML.report = () => reportBody() + digestHTML();
+  TAB_HTML.report = () => reportBody() + viewsHTML() + digestHTML();
   function reportBody() {
     const chips = `<div class="chips sub">${PERIODS.map(([k, label]) =>
       `<button class="chip${S.adm.period === k ? ' on' : ''}" data-act="report-period" data-v="${k}">${t(label)}</button>`).join('')}</div>`;
@@ -973,6 +974,38 @@ export function installAdmin(ctx) {
       ${reviews ? `<div class="sec-h">${t('rReviews')}</div><div class="sec">${reviews}</div>` : ''}
       ${exportBtn}`;
   }
+  // Who looked, put in the cart and bought: totals, the products people look at but do not buy, the most viewed.
+  function viewsHTML() {
+    const v = S.adm.views;
+    if (!S.adm.report || S.adm.report.error || !v) return ''; // the block above shows the spinner or the error
+    const head = `<div class="sec-h" style="margin-top:26px">${t('vTitle')}</div>`;
+    if (!v.viewers) return `${head}<div class="sec-f">${t('vNone')}</div>`;
+    const pct = (n) => `${Math.round((n / v.viewers) * 100)}%`;
+    const tile = (label, n, sub = '') => `<div class="tile"><small>${label}</small><b>${fmt(n)}</b>${sub ? `<span>${sub}</span>` : ''}</div>`;
+    const items = v.items.map((x) => [x, S.adm.data.products.find((p) => p.id === x.id)]).filter(([, p]) => p);
+    const row = ([x, p], why) => {
+      const [code, detail] = why ? weakReason(p, x) : [];
+      return `<button class="row" data-act="adm-product" data-id="${p.id}">
+        <div class="row-img">${p.photos?.[0] ? `<img src="${esc(p.photos[0])}" alt="" loading="lazy">` : ''}</div>
+        <div class="row-main"><div class="row-title">${esc(L(p, 'name') || '—')}</div>
+          <div class="row-sub">${t('vLine', x.viewers, x.carted)}</div>
+          ${why ? `<div class="row-sub why">${esc(t(`vWhy_${code}`, detail))}</div>` : ''}</div>
+        <div class="row-end"><b>${x.buyers}</b><small>${t('vBuyers')}</small></div>${icon.chev}</button>`;
+    };
+    const weak = items.filter(([x]) => isWeak(x)).slice(0, 10);
+    const top = S.adm.viewsAll ? items : items.slice(0, 5);
+    return `${head}
+      <div class="tiles three">
+        ${tile(t('vLooked'), v.viewers)}${tile(t('vCarted'), v.carted, pct(v.carted))}${tile(t('vBought'), v.buyers, pct(v.buyers))}
+      </div>
+      <div class="sec-h">${t('vWeak')}</div>
+      ${weak.length ? `<div class="sec">${weak.map((x) => row(x, true)).join('')}</div>` : `<div class="sec-f">${t('vWeakNone', WEAK_VIEWERS)}</div>`}
+      <div class="sec-h">${t('vTop')}</div>
+      <div class="sec">${top.map((x) => row(x)).join('')}</div>
+      ${items.length > top.length ? `<div class="more-wrap"><button class="secondary" data-act="views-all">${t('vAll', items.length)}</button></div>` : ''}
+      <div class="sec-f">${t('vHint', dmy(v.since))}</div>`;
+  }
+  A['views-all'] = () => { S.adm.viewsAll = true; render(); };
   // The morning summary in the bot: the hour (Tashkent), what counts as running out, and a test send.
   function digestHTML() {
     const st = S.adm.data.settings || {};
@@ -1025,7 +1058,7 @@ export function installAdmin(ctx) {
     S.adm.exporting = false;
     if (cur().name === 'admin') render();
   };
-  A['report-period'] = (d) => { S.adm.period = d.v; TG.haptic.sel(); loadReport(); render(); };
+  A['report-period'] = (d) => { S.adm.period = d.v; S.adm.viewsAll = false; TG.haptic.sel(); loadReport(); render(); };
 
   // ---------- marketing: promo codes, cart reminders, news ----------
   let mktSeq = 0;

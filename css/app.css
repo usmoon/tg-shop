@@ -337,6 +337,8 @@ a.btn { text-decoration: none; }
 .ocard-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .ocard-items { color: var(--hint); font-size: 13.5px; margin-top: 6px; overflow-wrap: anywhere; }
 .ocard-total { color: var(--acc); font-weight: 700; margin-top: 8px; }
+.link-btn.ocard-cancel { display: block; min-height: 40px; margin-bottom: -6px; font-size: 14px; color: var(--destr); }
+.ocard-cancel:disabled { opacity: .55; }
 .pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; background: var(--pale); }
 .st-new { background: #2481cc1f; color: #1d6fb0; }
 .st-accepted { background: #e69a141f; color: #a86a00; }
@@ -528,6 +530,9 @@ body.sheet-open .toast { bottom: auto; top: calc(18px + env(safe-area-inset-top,
 .tile small { display: block; color: var(--hint); font-size: 12.5px; }
 .tile b { display: block; margin-top: 4px; font-size: 18px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .tile span { display: block; margin-top: 2px; font-size: 12px; color: var(--hint); }
+.tiles.three { grid-template-columns: repeat(3, 1fr); }
+.row-sub.why { white-space: normal; color: var(--text); }
+.row-end small { color: var(--hint); font-size: 12px; }
 .st-pills { display: flex; flex-wrap: wrap; gap: 6px; padding: 14px var(--pad) 0; }
 .rank { width: 26px; height: 26px; flex: none; border-radius: 50%; display: grid; place-items: center; background: var(--pale); font-weight: 700; font-size: 13px; }
 .row > .ic:first-child { width: 22px; height: 22px; color: var(--hint); flex: none; }
