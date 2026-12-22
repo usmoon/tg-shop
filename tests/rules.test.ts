@@ -456,7 +456,7 @@ Deno.test('an order cancelled by the buyer: the message to the team and the orde
     items: [{ name_uz: 'Ko‘ylak', name_ru: 'Рубашка', size: 'M', qty: 2, price: 100000, tracked: true }],
   };
   assertEquals((srv as Any).canceledText(o, 'ru'),
-    '✖️ <b>Покупатель отменил заказ №1004</b>\n👤 Ali &lt;b&gt; · @ali · #u7\n• Рубашка — M × 2\n<b>Итого: 200 000 сум</b>\n📦 Товары вернулись на склад');
+    '❌ <b>Покупатель отменил заказ №1004</b>\n👤 Ali &lt;b&gt; · @ali · #u7\n• Рубашка — M × 2\n<b>Итого: 200 000 сум</b>\n📦 Товары вернулись на склад');
   assert(!(srv as Any).canceledText({ ...o, items: [{ ...o.items[0], tracked: false }] }, 'uz').includes('omborga'), 'nothing to return without stock');
   assert(srv.orderText(o, 'ru').includes('Отменён (покупателем)'));
   assert(!srv.orderText({ ...o, canceled_by: null }, 'ru').includes('покупателем'), 'cancelled by the shop');
@@ -472,4 +472,11 @@ Deno.test('products people look at but do not buy, and the first thing to check'
   assertEquals(web.weakReason({ ...full, photos: ['https://x/1.jpg'] }, x(10, 1, 0)), ['photos']);
   assertEquals(web.weakReason(full, x(10, 1, 0)), ['price']);
   assertEquals(web.weakReason({ ...bag, photos: ['a', 'b'] }, x(10, 0, 0)), ['price'], 'a product without sizes');
+});
+
+Deno.test('the first message to the buyer says pickup or delivery', () => {
+  const o = { id: 5, lang: 'ru', total: 1000, delivery: 'pickup', delivery_date: '2026-12-23', delivery_slot: '10:00 – 14:00', payment: 'cash' };
+  assert((srv as Any).buyerNewText(o, {}).includes('Самовывоз: 23.12.2026, 10:00 – 14:00'));
+  assert((srv as Any).buyerNewText({ ...o, delivery: 'delivery' }, {}).includes('Доставка: 23.12.2026'));
+  assert((srv as Any).buyerNewText({ ...o, lang: 'uz' }, {}).includes('Olib ketish: 23.12.2026'));
 });

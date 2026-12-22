@@ -1108,7 +1108,7 @@ async function submitOrder() {
       },
     });
     S.lastOrder = {
-      ...res, payment: f.payment, date: withSlot ? f.date : null, slot: f.slot,
+      ...res, payment: f.payment, date: withSlot ? f.date : null, slot: f.slot, pickup: f.delivery === 'pickup',
       term: withSlot ? '' : `${L(zone, 'name')} · ${t('daysN', zone.days_min, zone.days_max)}`,
     };
     S.cart = [];
@@ -1168,7 +1168,7 @@ V.done = {
     return `<div class="done"><div class="done-ic">${icon.check}</div>
       <h2>${t('thanks')}</h2>
       <p class="muted">${t('orderNo', o.id)} · ${money(o.total)}</p>
-      ${o.date ? `<p class="muted">${t('deliveryWhen')}: ${esc(dmy(o.date))} · ${esc(o.slot)}</p>` : o.term ? `<p class="muted">${t('zoneTerm')}: ${esc(o.term)}</p>` : ''}
+      ${o.date ? `<p class="muted">${t(o.pickup ? 'pickupWhen' : 'deliveryWhen')}: ${esc(dmy(o.date))} · ${esc(o.slot)}</p>` : o.term ? `<p class="muted">${t('zoneTerm')}: ${esc(o.term)}</p>` : ''}
       <p class="muted">${t('thanksHint')}</p>${card}
       <button class="secondary" data-act="tab" data-v="profile">${t('myOrders')}</button></div>`;
   },
@@ -1264,7 +1264,7 @@ async function loadMyOrders() {
 // The buyer changes their mind before the shop has confirmed the order.
 A['order-cancel'] = async (d) => {
   const id = Number(d.id);
-  if (S.canceling || !(await TG.confirmBox(t('cancelMineConfirm', id)))) return;
+  if (S.canceling || !(await TG.confirmBox(t('cancelMineConfirm', id), t('cancelYes'), t('cancelNo')))) return;
   S.canceling = id;
   render();
   try {

@@ -285,7 +285,7 @@ export function installAdmin(ctx) {
         <div class="sec">
           ${kv(t('receive'), o.delivery === 'pickup' ? t('pickup') : o.zone ? t('zoneOpt', L(o.zone, 'name')) : t('courier'))}
           ${kv(t('address'), o.address)}
-          ${o.delivery_date ? kv(t('deliveryWhen'), `${dmy(o.delivery_date)} · ${o.delivery_slot || ''}`) : zoneTerm(o) ? kv(t('zoneTerm'), zoneTerm(o)) : ''}
+          ${o.delivery_date ? kv(t(o.delivery === 'pickup' ? 'pickupWhen' : 'deliveryWhen'), `${dmy(o.delivery_date)} · ${o.delivery_slot || ''}`) : zoneTerm(o) ? kv(t('zoneTerm'), zoneTerm(o)) : ''}
           ${mapUrl ? `<button class="opt-row-btn" data-act="adm-open" data-url="${esc(mapUrl)}">${icon.pin}${t('openMap')}</button>` : ''}
           ${courier}
         </div>
@@ -337,7 +337,7 @@ export function installAdmin(ctx) {
     const o = orderById(Number(d.id));
     if (!o || o.status === d.v) return;
     if (d.v === 'shipping') { openCourier(o); return; }
-    if (d.v === 'canceled' && !(await TG.confirmBox(t('cancelConfirm')))) return;
+    if (d.v === 'canceled' && !(await TG.confirmBox(t('cancelConfirm'), t('cancelYes'), t('cancelNo')))) return;
     if (await setStatus(o, d.v, null)) render();
   };
   A['adm-paid'] = async (d) => {

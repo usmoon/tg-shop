@@ -76,10 +76,10 @@ const TX = {
     when: 'Vaqt', map: 'Xaritada',
     goods: 'Mahsulotlar', delivery: 'Yetkazib berish', free: 'bepul', total: 'Jami',
     replyHint: 'Xaridorga yozish uchun shu xabarga javob (reply) qiling.',
-    btn: { accepted: '✅ Qabul qilish', shipping: '🚚 Kuryerga topshirish', done: '📦 Yetkazildi', canceled: '✖️ Bekor qilish' },
+    btn: { accepted: '✅ Qabul qilish', shipping: '🚚 Kuryerga topshirish', done: '📦 Yetkazildi', canceled: '❌ Bekor qilish' },
     buyerNew: (id: number, total: string) =>
       `✅ Buyurtmangiz №${id} qabul qilindi!\nJami: <b>${total}</b>\n\nTez orada siz bilan bog‘lanamiz.`,
-    buyerWhen: (when: string) => `\n🗓 Yetkazib berish: ${when} (taxminiy, menejer aniqlaydi)`,
+    buyerWhen: (when: string, pickup: boolean) => `\n🗓 ${pickup ? 'Olib ketish' : 'Yetkazib berish'}: ${when} (taxminiy, menejer aniqlaydi)`,
     buyerTerm: (term: string) => `\n🗓 Yetkazib berish muddati: ${term} (jo‘natganimizda xabar beramiz)`,
     days: (min: number, max: number) => `${span(min, max)} kun`,
     term: 'Muddat',
@@ -90,11 +90,11 @@ const TX = {
       accepted: (id: number) => `👍 Buyurtma №${id} qabul qilindi va tayyorlanmoqda.`,
       shipping: (id: number) => `🚚 Buyurtma №${id} kuryerga topshirildi.`,
       done: (id: number) => `📦 Buyurtma №${id} yetkazildi. Xaridingiz uchun rahmat!`,
-      canceled: (id: number) => `✖️ Buyurtma №${id} bekor qilindi. Savollar bo‘lsa, shu yerga yozing.`,
+      canceled: (id: number) => `❌ Buyurtma №${id} bekor qilindi. Savollar bo‘lsa, shu yerga yozing.`,
       new: (id: number) => `Buyurtma №${id}: yangi`,
     },
-    buyerCanceled: (id: number) => `✖️ Siz №${id} buyurtmani bekor qildingiz. Fikringiz o‘zgarsa, do‘konda yangisini rasmiylashtiring.`,
-    teamCanceled: (id: number) => `✖️ <b>Xaridor №${id} buyurtmani bekor qildi</b>`,
+    buyerCanceled: (id: number) => `❌ Siz №${id} buyurtmani bekor qildingiz. Fikringiz o‘zgarsa, do‘konda yangisini rasmiylashtiring.`,
+    teamCanceled: (id: number) => `❌ <b>Xaridor №${id} buyurtmani bekor qildi</b>`,
     byBuyer: 'xaridor tomonidan',
     stockBack: '📦 Mahsulotlar omborga qaytdi',
     buyerCourier: (name: string, phone: string) => `\nKuryer · ${name}\n📞 ${phone}`,
@@ -168,10 +168,10 @@ const TX = {
     when: 'Время', map: 'На карте',
     goods: 'Товары', delivery: 'Доставка', free: 'бесплатно', total: 'Итого',
     replyHint: 'Чтобы написать покупателю, ответьте (reply) на это сообщение.',
-    btn: { accepted: '✅ Принять', shipping: '🚚 Передать курьеру', done: '📦 Доставлен', canceled: '✖️ Отменить' },
+    btn: { accepted: '✅ Принять', shipping: '🚚 Передать курьеру', done: '📦 Доставлен', canceled: '❌ Отменить' },
     buyerNew: (id: number, total: string) =>
       `✅ Ваш заказ №${id} принят!\nИтого: <b>${total}</b>\n\nМы скоро свяжемся с вами.`,
-    buyerWhen: (when: string) => `\n🗓 Доставка: ${when} (предварительно, менеджер уточнит)`,
+    buyerWhen: (when: string, pickup: boolean) => `\n🗓 ${pickup ? 'Самовывоз' : 'Доставка'}: ${when} (предварительно, менеджер уточнит)`,
     buyerTerm: (term: string) => `\n🗓 Срок доставки: ${term} (сообщим, когда отправим заказ)`,
     days: (min: number, max: number) => `${span(min, max)} ${ruDays(max)}`,
     term: 'Срок',
@@ -182,11 +182,11 @@ const TX = {
       accepted: (id: number) => `👍 Заказ №${id} принят и собирается.`,
       shipping: (id: number) => `🚚 Заказ №${id} передан курьеру.`,
       done: (id: number) => `📦 Заказ №${id} доставлен. Спасибо за покупку!`,
-      canceled: (id: number) => `✖️ Заказ №${id} отменён. Если есть вопросы — напишите сюда.`,
+      canceled: (id: number) => `❌ Заказ №${id} отменён. Если есть вопросы — напишите сюда.`,
       new: (id: number) => `Заказ №${id}: новый`,
     },
-    buyerCanceled: (id: number) => `✖️ Вы отменили заказ №${id}. Если передумаете, оформите новый в магазине.`,
-    teamCanceled: (id: number) => `✖️ <b>Покупатель отменил заказ №${id}</b>`,
+    buyerCanceled: (id: number) => `❌ Вы отменили заказ №${id}. Если передумаете, оформите новый в магазине.`,
+    teamCanceled: (id: number) => `❌ <b>Покупатель отменил заказ №${id}</b>`,
     byBuyer: 'покупателем',
     stockBack: '📦 Товары вернулись на склад',
     buyerCourier: (name: string, phone: string) => `\nКурьер · ${name}\n📞 ${phone}`,
@@ -1209,14 +1209,17 @@ async function notifyBuyerPaid(o: Row) {
   await db.from('orders').update({ payment_notice }).eq('id', o.id).eq('paid', true);
   return payment_notice;
 }
-async function notifyBuyerNew(o: Row, s: Row) {
+export function buyerNewText(o: Row, s: Row) {
   const T = tx(o.lang);
   let msg = T.buyerNew(o.id, `${fmt(o.total)} ${T.cur}`);
-  if (o.delivery_date) msg += T.buyerWhen(`${dmy(o.delivery_date)}, ${o.delivery_slot}`);
+  if (o.delivery_date) msg += T.buyerWhen(`${dmy(o.delivery_date)}, ${o.delivery_slot}`, o.delivery === 'pickup');
   else if (zoneTerm(o, o.lang)) msg += T.buyerTerm(`${h(pick(o.zone, 'name', o.lang))} · ${zoneTerm(o, o.lang)}`);
   if (o.payment === 'card' && s.card_number) msg += T.buyerCard(h(s.card_number), h(s.card_owner));
   if (o.payment === 'click' || o.payment === 'payme') msg += T.buyerAgree(o.payment === 'click' ? 'Click' : 'Payme');
-  const r = await send(o.tg_user_id, msg, {}, 3);
+  return msg;
+}
+async function notifyBuyerNew(o: Row, s: Row) {
+  const r = await send(o.tg_user_id, buyerNewText(o, s), {}, 3);
   const status_notice = r.ok ? 'sent' : 'failed';
   await db.from('orders').update({ status_notice }).eq('id', o.id).eq('status', 'new');
   return status_notice;

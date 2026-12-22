@@ -89,9 +89,13 @@ export const haptic = {
 };
 
 // ---- Dialogs ----
-export function confirmBox(msg) {
+// yes / no: own button labels, for questions where Telegram's "OK / Cancel" would be unclear ("Cancel the order?").
+export function confirmBox(msg, yes, no) {
   return new Promise((resolve) => {
-    if (ver('6.2')) {
+    if (ver('6.2') && yes) {
+      const buttons = [{ id: 'no', type: 'default', text: no }, { id: 'yes', type: 'destructive', text: yes }];
+      try { tg.showPopup({ message: msg, buttons }, (id) => resolve(id === 'yes')); return; } catch { /* popup busy */ }
+    } else if (ver('6.2')) {
       try { tg.showConfirm(msg, (ok) => resolve(!!ok)); return; } catch { /* popup busy */ }
     }
     resolve(window.confirm(msg));
