@@ -196,6 +196,8 @@ function go(name, params = {}) {
 function back() {
   if (S.stack.length < 2) return;
   S.stack.pop();
+  // A link from the bot opens the admin panel over a profile that has not loaded its orders yet.
+  if (cur().name === 'profile' && !S.myOrders) loadMyOrders();
   render(cur().name === 'home' ? S.homeY : 0);
 }
 function reset(name, params) {
