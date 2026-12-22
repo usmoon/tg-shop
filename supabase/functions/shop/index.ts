@@ -694,9 +694,12 @@ export function productFacts(p: Row, l: Lang) {
     p.colors?.length ? `🎨 ${h(p.colors.map((c: Row) => pick(c, 'name', l)).filter(Boolean).join(', '))}` : '',
   ].filter(Boolean);
 }
+// Telegram turns a name like NO.NAME into a link to a stranger's site (.name is a real domain).
+// An invisible word joiner after the dot keeps it plain text.
+export const shopLabel = (name: string) => h(name).replace(/\.(?=\S)/g, '.\u2060');
 // The card a buyer sends to a friend: name, price, sizes, colours and the shop's name.
 export function shareCaption(p: Row, l: Lang, shopName: string) {
-  return `<b>${h(pick(p, 'name', l))}</b>\n${productFacts(p, l).join('\n')}${shopName ? `\n\n🛍 ${h(shopName)}` : ''}`;
+  return `<b>${h(pick(p, 'name', l))}</b>\n${productFacts(p, l).join('\n')}${shopName ? `\n\n🛍 ${shopLabel(shopName)}` : ''}`;
 }
 const dmy = (d: string) => (d ? d.split('-').reverse().join('.') : '');
 const mapLink = (p: Row) => `https://maps.google.com/?q=${p.lat},${p.lon}`;
@@ -1290,7 +1293,7 @@ async function onUpdate(u: Row) {
   const T = tx(l);
   if (text.startsWith('/start')) {
     await touchCustomer(m.from, l, { blocked: false });
-    const shop = h(s.shop_name || 'Do‘kon');
+    const shop = shopLabel(s.shop_name || 'Do‘kon');
     const kb = WEBAPP_URL ? { inline_keyboard: [[{ text: T.openShop, web_app: { url: WEBAPP_URL } }]] } : undefined;
     const note = role === 'owner' ? T.welcomeAdmin : role === 'manager' ? T.welcomeManager : '';
     await send(chat.id, T.welcome(shop) + note, kb ? { reply_markup: kb } : {});
@@ -1740,7 +1743,7 @@ async function onAction(user: Row, age: number, b: Row) {
       const s = await getSettings();
       if (!s.channel) throw new Fail('no_channel');
       const langs: Lang[] = s.post_lang === 'both' ? ['uz', 'ru'] : [s.post_lang === 'ru' ? 'ru' : 'uz'];
-      const text = langs.map((l) => tx(l).shopPost(h(s.shop_name || 'Do‘kon'), h(l === 'ru' ? s.tagline_ru : s.tagline_uz))).join('\n\n');
+      const text = langs.map((l) => tx(l).shopPost(shopLabel(s.shop_name || 'Do‘kon'), h(l === 'ru' ? s.tagline_ru : s.tagline_uz))).join('\n\n');
       const btn = langs.map((l) => tx(l).openShop.replace('🛍 ', '')).join(' / ');
       const r = await send(s.channel, text, { reply_markup: { inline_keyboard: [[{ text: `🛍 ${btn}`, url: await appLink('shop') }]] } });
       if (!r.ok) throw new Fail(`telegram: ${r.description ?? 'error'}`);

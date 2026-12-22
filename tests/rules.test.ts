@@ -441,6 +441,9 @@ Deno.test('the team message, the buyer card and the share card show the zone', (
   assert(town.includes('🗓 23.12.2026 · 10:00 – 14:00') && !town.includes('Срок'), town);
 
   const card = (srv as Any).shareCaption({ ...shirt, old_price: 120000 }, 'ru', 'NO.NAME');
-  assertEquals(card, '<b>Рубашка</b>\n💰 <b>100 000 сум</b> <s>120 000</s>\n📏 M · L\n🎨 Чёрный, Белый\n\n🛍 NO.NAME');
+  assertEquals(card, '<b>Рубашка</b>\n💰 <b>100 000 сум</b> <s>120 000</s>\n📏 M · L\n🎨 Чёрный, Белый\n\n🛍 NO.\u2060NAME');
+  // Telegram must not see a web address in the shop's name; other names stay as they are.
+  const label = (srv as Any).shopLabel;
+  assertEquals([label('NO.NAME'), label('A.B.C'), label('Shop & Co.'), label('MOSA')], ['NO.\u2060NAME', 'A.\u2060B.\u2060C', 'Shop &amp; Co.', 'MOSA']);
   assert(!(srv as Any).shareCaption({ ...bag, old_price: 40000 }, 'uz', '').includes('<s>'), 'an old price below the price is not shown');
 });
