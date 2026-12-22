@@ -305,6 +305,14 @@ const heartBtn = (id) => {
   return `<button class="round heart" data-act="fav" data-id="${id}" aria-pressed="${on}" aria-label="${t(on ? 'favRemove' : 'favAdd')}">${on ? icon.heartOn : icon.heart}</button>`;
 };
 
+// The sizes a buyer can get now, in any colour: a quiet line on the card.
+function sizesLine(p) {
+  if (!p.sizes?.length) return '';
+  const shades = p.track_stock ? colorsFor(p) : [];
+  const have = new Set((shades.length ? shades.map((c) => c.hex) : [null]).flatMap((hex) => sizesFor(p, hex)));
+  return p.sizes.filter((z) => have.has(z)).join(' · ');
+}
+
 function card(p) {
   const off = discount(p);
   const name = L(p, 'name');
@@ -316,10 +324,11 @@ function card(p) {
   const tones = shades.length > 1
     ? `<div class="tones">${shades.slice(0, 6).map((c) => `<i style="background:${esc(c.hex)}" title="${esc(L(c, 'name'))}"></i>`).join('')}</div>`
     : '';
+  const sizes = ok ? sizesLine(p) : '';
   return `<article class="card${ok ? '' : ' is-out'}">
     <div class="photo-wrap"><button class="photo" data-act="open" data-id="${p.id}" aria-label="${esc(name)}">${img}</button>${badge}${saleEnds(p) ? `<span class="badge till">${saleEnds(p, true)}</span>` : ''}${heartBtn(p.id)}</div>
     <button class="title" data-act="open" data-id="${p.id}"><span>${esc(name)}</span></button>
-    ${tones}
+    ${sizes ? `<div class="card-sizes">${esc(sizes)}</div>` : ''}${tones}
     <div class="price-row">
       <div class="price">${money(p.price)}${off ? `<s>${fmt(p.old_price)}</s>` : ''}</div>
       ${ok
@@ -483,8 +492,8 @@ V.home = {
       return emptyBlock(icon.x, t('err'), errText(S.loadErr), `<button class="btn" data-act="reload">${t('retry')}</button>`);
     }
     if (!S.catalog) {
-      const sk = Array.from({ length: 4 }, () => '<div><div class="skel" style="aspect-ratio:.89"></div><div class="skel" style="height:14px;margin-top:10px;width:80%"></div><div class="skel" style="height:14px;margin-top:8px;width:50%"></div></div>').join('');
-      return `<div class="skel" style="margin:0 var(--pad);height:200px"></div><div class="skel" style="margin:18px var(--pad);height:47px"></div><div class="grid">${sk}</div>`;
+      const sk = Array.from({ length: 4 }, () => '<div><div class="skel" style="aspect-ratio:3/4"></div><div class="skel" style="height:14px;margin-top:10px;width:80%"></div><div class="skel" style="height:14px;margin-top:8px;width:50%"></div></div>').join('');
+      return `<div class="skel" style="margin:0 var(--pad);height:148px"></div><div class="skel" style="margin:18px var(--pad);height:47px"></div><div class="grid">${sk}</div>`;
     }
     const all = S.catalog.products;
     const cats = S.catalog.categories.filter((c) => all.some((p) => p.category_id === c.id));
@@ -502,6 +511,10 @@ A.cat = (d) => {
   S.cat = d.v === '' ? null : d.v === 'sale' ? 'sale' : Number(d.v);
   TG.haptic.sel();
   render();
+  // The chips stay on screen while scrolling: a new category starts from its first model.
+  const grid = document.getElementById('grid');
+  const chips = root.querySelector('.chips');
+  if (grid && chips) window.scrollTo(0, Math.min(window.scrollY, grid.offsetTop - chips.offsetHeight));
 };
 A.hero = () => {
   TG.haptic.sel();
@@ -657,7 +670,7 @@ function sheetHTML(p, descOpen, chartOpen) {
   return `
     <div class="gal-wrap">
       <div class="gal">${shown.map((u) => (u ? `<img src="${esc(u)}" alt="">` : `<div class="noimg-big">${icon.image}</div>`)).join('')}</div>
-      ${shown.length > 1 ? `<div class="dots">${shown.map((_, i) => `<i class="${i === (sel.photo || 0) ? 'on' : ''}"></i>`).join('')}</div>` : ''}
+      ${shown.length > 1 ? `<span class="gal-n">${(sel.photo || 0) + 1} / ${shown.length}</span>` : ''}
       ${off ? `<span class="badge sale">−${off}%</span>` : p.is_new ? `<span class="badge">${t('isNew')}</span>` : ''}
       <button class="round share" data-act="share" data-id="${p.id}" aria-label="${t('share')}">${icon.share}</button>
       <button class="round close" data-act="sheet-close" aria-label="${t('close')}">${icon.x}</button>
@@ -682,11 +695,11 @@ function sheetHTML(p, descOpen, chartOpen) {
         : `<button class="link-btn wait-link" data-act="wait-open">${t('noSize')}</button>`) : ''}` : ''}
     ${waitBySize ? `<div class="legend">${t('waitPick')}</div>${waitChips(p, p.sizes)}` : ''}
     ${note ? `<div class="stock-note${left !== null && left <= 2 ? ' low' : ''}" aria-live="polite">${esc(note)}</div>` : ''}
-    ${btn}
     ${facts.length ? `<div class="facts">${facts.join('<br>')}</div>` : ''}
     ${chartHTML(p, chartOpen)}
     ${L(p, 'desc') ? `<details class="desc"${descOpen ? ' open' : ''}><summary>${t('descr')}</summary><p>${esc(L(p, 'desc'))}</p></details>` : ''}
-    ${railsHTML(p)}`;
+    ${railsHTML(p)}
+    <div class="buybar">${btn}</div>`;
 }
 
 function renderSheet() {
@@ -698,17 +711,16 @@ function renderSheet() {
   const descOpen = old?.querySelector('.desc:not(.chart)')?.open;
   const chartOpen = old?.querySelector('.chart')?.open;
   sheetEl.innerHTML = `<div class="backdrop" data-act="sheet-close"></div>
-    <div class="sheet${S.sheet.fresh ? ' enter' : ''}" role="dialog" aria-modal="true" aria-label="${esc(L(p, 'name'))}">${sheetHTML(p, descOpen, chartOpen)}</div>`;
+    <div class="sheet psheet${S.sheet.fresh ? ' enter' : ''}" role="dialog" aria-modal="true" aria-label="${esc(L(p, 'name'))}">${sheetHTML(p, descOpen, chartOpen)}</div>`;
   S.sheet.fresh = false;
   sheetEl.hidden = false;
   document.body.classList.add('sheet-open');
   sheetEl.querySelector('.sheet').scrollTop = top;
   const g = sheetEl.querySelector('.gal');
   if (S.sel.photo) g.scrollLeft = S.sel.photo * g.clientWidth;
-  const dots = sheetEl.querySelectorAll('.dots i');
+  const num = sheetEl.querySelector('.gal-n');
   g.addEventListener('scroll', () => {
-    const i = galleryIndex();
-    dots.forEach((dot, k) => dot.classList.toggle('on', k === i));
+    if (num) num.textContent = `${galleryIndex() + 1} / ${g.children.length}`;
   }, { passive: true });
 }
 
