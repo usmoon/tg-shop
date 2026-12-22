@@ -725,8 +725,13 @@ function sheetHTML(p, descOpen, chartOpen) {
   const zones = zonesOf(s);
   if (zones.length) {
     const low = Math.min(...zones.map((z) => z.price));
+    // Free delivery from a sum: for everyone, or with the names of the zones that have it.
     const free = sameFree(zones);
-    facts.push(low ? t('deliveryFromFact', money(low)) + (free ? `. ${t('freeFromFact', money(free))}` : '') : t('freeReached'));
+    const some = free ? [] : zones.filter((z) => z.price && z.free_from);
+    const fact = free ? t('freeFromFact', money(free))
+      : some.length && some.every((z) => z.free_from === some[0].free_from)
+        ? t('freeZoneFact', esc(some.map((z) => L(z, 'name')).join(', ')), money(some[0].free_from)) : '';
+    facts.push(low ? t('deliveryFromFact', money(low)) + (fact ? `. ${fact}` : '') : t('freeReached'));
   } else if (s.delivery_price) facts.push(t('deliveryFact', money(s.delivery_price)) + (s.free_from ? `. ${t('freeFromFact', money(s.free_from))}` : ''));
   if (s.pickup_address) facts.push(`${t('pickupFact')}: ${esc(s.pickup_address)}`);
   return `
@@ -911,7 +916,9 @@ const sameFree = (zones) => {
 const shortSum = (n) => (n >= 1e6 && n % 1e4 === 0 ? t('mln', String(n / 1e6).replace('.', ',')) : fmt(n));
 // What the buyer gets for a bigger order: free delivery (from ff) and the gifts, on one line. '' when there is nothing
 // (in the checkout also when everything is reached: the gift and the delivery are in the sums below).
-function goalsHTML(sum, ff, where = '', ahead = false) {
+// zone: its name, when free delivery is not the same everywhere.
+function goalsHTML(sum, ff, zone = '', ahead = false) {
+  const where = zone ? ` <small>${esc(t('freeForZone', zone))}</small>` : '';
   const lines = giftLines();
   const goals = giftsOf(settings()).map((g) => giftItem(g, S.catalog.products, lines)).filter(Boolean).map((g) => ({ from: g.from, gift: g }));
   const gifts = goals.length;
@@ -937,7 +944,7 @@ function goalsHTML(sum, ff, where = '', ahead = false) {
     <div class="g-line" style="--n:${n}"><i class="g-fill" style="width:${Math.round(part * 100)}%"></i>${goals.map((g, i) => {
       const done = next < 0 || i < next;
       const face = done ? icon.check : !g.gift ? icon.truck : g.gift.photo ? `<img src="${esc(g.gift.photo)}" alt="">` : icon.gift;
-      return `<div class="g-goal${done ? ' done' : ''}"><span class="g-ic">${face}</span><b>${shortSum(g.from)}</b><small>${esc(g.gift ? L(g.gift, 'name') : t('freeShort'))}</small></div>`;
+      return `<div class="g-goal${done ? ' done' : ''}"><span class="g-ic">${face}</span><b>${shortSum(g.from)}</b><small>${esc(g.gift ? L(g.gift, 'name') : zone ? t('freeShortZone', zone) : t('freeShort'))}</small></div>`;
     }).join('')}</div>${gifts > 1 ? `<p class="g-note">${t('giftOne')}</p>` : ''}</div>`;
 }
 
@@ -1014,7 +1021,7 @@ V.cart = {
         ${l.ok ? `<div class="qty"><button data-act="qty" data-key="${esc(l.key)}" data-d="-1" aria-label="${l.qty > 1 ? t('less') : t('remove')}">−</button><span>${l.qty}</span><button data-act="qty" data-key="${esc(l.key)}" data-d="1" aria-label="${t('more')}"${l.qty >= Math.min(LIMITS.qty, l.left) ? ' disabled' : ''}>+</button></div>` : ''}
       </div>`;
     }).join('');
-    const where = z && zones.length > 1 && !sameFree(zones) ? ` <small>${esc(t('freeForZone', L(z, 'name')))}</small>` : '';
+    const where = z && zones.length > 1 && !sameFree(zones) ? L(z, 'name') : '';
     const goals = goalsHTML(sub, price ? ff : 0, ff && price ? where : '');
     const gift = giftNow(sub);
     const giftRow = gift ? `<div class="cl gift"><span class="thumb">${gift.photo ? `<img src="${esc(gift.photo)}" alt="">` : icon.gift}</span>
