@@ -434,6 +434,7 @@ a.btn { text-decoration: none; }
 .kv { display: flex; justify-content: space-between; gap: 16px; padding: 11px 14px; }
 .kv > span:first-child { flex: none; color: var(--hint); }
 .kv > span:last-child { text-align: right; word-break: break-word; }
+.kv > span:only-child { flex: 1; min-width: 0; text-align: left; } /* a whole sentence: it wraps */
 .acts { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px; }
 .acts .btn { flex: 1; min-width: 120px; min-height: 42px; font-size: 14.5px; }
 .st-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 12px; }
