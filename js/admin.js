@@ -1562,6 +1562,7 @@ export function installAdmin(ctx) {
         ${field(t('taglineUz'), 'sedit.tagline_uz', s.tagline_uz || '', 'maxlength="140"')}
         ${field(t('taglineRu'), 'sedit.tagline_ru', s.tagline_ru || '', 'maxlength="140"')}
       </div>
+      <div class="sec" style="margin-top:16px">${market.hallRow()}</div>
       <div class="sec-h">${t('sDelivery')}</div>
       <div class="sec">
         ${zones.length ? '' : `${field(`${t('deliveryPrice')}, ${t('cur')}`, 'sedit.delivery_price', s.delivery_price || '', 'inputmode="numeric" placeholder="0"')}
@@ -1828,7 +1829,7 @@ export function installAdmin(ctx) {
   };
 
   tools = installTools(ctx, { TAB_HTML, field, dateField, toggle, num, kv, fail, putOrder, orderById, fetchOrder });
-  market = installMarket(ctx, { field, toggle, num, fail, loadMarketing });
+  market = installMarket(ctx, { field, area, toggle, num, fail, loadMarketing });
 
   // Links from Telegram: o_<id> opens an order, rs_<id> the stock of one product.
   return {

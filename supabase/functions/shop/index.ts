@@ -327,13 +327,13 @@ export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
   receipts: 5, gifts: 5, promoBatch: 100, promos: 900, bulk: 300,
-  looks: 30, lookItems: 6, posts: 100,
+  looks: 30, lookItems: 6, posts: 100, hall: 4,
 };
 const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
   'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock', 'zones',
-  'pay_hours', 'gifts', 'looks',
+  'pay_hours', 'gifts', 'looks', 'showroom',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
 export const DIGEST_HOURS = [0, 8, 9, 10, 12];
@@ -471,10 +471,27 @@ export function cleanSettings(s: Row) {
     else if (k === 'zones') out[k] = cleanZones(s[k]);
     else if (k === 'gifts') out[k] = cleanGifts(s[k]);
     else if (k === 'looks') out[k] = cleanLooks(s[k]);
+    else if (k === 'showroom') out[k] = cleanShowroom(s[k]);
     else if (k === 'pay_hours') out[k] = PAY_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
   return out;
+}
+// The showroom (see js/shared.js): the address, the hours, a few words, a link to the map and photos.
+export function webLink(v: unknown) {
+  const s = String(v ?? '').trim();
+  const found = s.match(/https?:\/\/[^\s<>"']+/i)?.[0] || (/^[a-z0-9-]+(\.[a-z0-9-]+)+\/[^\s<>"']*$/i.test(s) ? `https://${s}` : '');
+  return found.length > 600 ? '' : found.replace(/^https?:/i, 'https:');
+}
+export function cleanShowroom(x: unknown) {
+  const o = (x && typeof x === 'object' ? x : {}) as Row;
+  const addr_uz = str(o.addr_uz, 160) || str(o.addr_ru, 160);
+  const text_uz = str(o.text_uz, 300) || str(o.text_ru, 300);
+  return {
+    on: o.on === true && !!addr_uz, addr_uz, addr_ru: str(o.addr_ru, 160) || addr_uz, hours: str(o.hours, 60),
+    text_uz, text_ru: str(o.text_ru, 300) || text_uz, map: webLink(o.map),
+    photos: ((Array.isArray(o.photos) ? o.photos : []) as unknown[]).map(String).filter((u) => /^https:\/\//.test(u)).slice(0, LIMITS.hall),
+  };
 }
 // Delivery zones (see js/shared.js): each has its own price, "free from" sum, and slots or a term in days.
 export function cleanZones(list: unknown) {
@@ -2410,10 +2427,12 @@ async function onAction(user: Row, age: number, b: Row) {
     }
     case 'admin.save_settings': {
       const data = cleanSettings(b.settings ?? {});
-      const was = ((await getSettings()).looks ?? []) as Row[];
+      const was = await getSettings();
       const { error } = await db.from('shop_settings').upsert({ id: 1, data });
       if (error) throw error;
-      await removePhotos(was.map((x) => String(x.photo ?? '')).filter((u) => u && !(data.looks as Row[]).some((x) => x.photo === u)));
+      const photosOf = (s: Row) => [...((s.looks ?? []) as Row[]).map((x) => String(x.photo ?? '')), ...((s.showroom?.photos ?? []) as string[])].filter(Boolean);
+      const kept = photosOf(data);
+      await removePhotos(photosOf(was).filter((u) => !kept.includes(u)));
       // Switched off: orders that were waiting are not cancelled later, when it is switched on again.
       if (!data.pay_hours) {
         const { error: pe } = await db.from('orders').update({ pay_due: null, pay_remind_at: null, pay_reminded_at: null }).not('pay_due', 'is', null);

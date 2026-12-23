@@ -207,6 +207,10 @@ function defaults() {
     channel: '', contact: '', orders_chat: '', post_lang: 'uz', admin_lang: 'uz',
     pay_click: true, pay_payme: true, seller_info: '', remind_hours: 3, digest_hour: 9, low_stock: 2, pay_hours: 24,
     zones: clone(DEMO_ZONES), gifts: clone(DEMO_GIFTS), looks: clone(DEMO_LOOKS),
+    showroom: {
+      on: true, addr_uz: 'Toshkent, Chilonzor tumani', addr_ru: 'Ташкент, Чиланзарский район', hours: '11:00–20:00',
+      text_uz: 'Hamma narsani ko‘rib, kiyib ko‘rish mumkin.', text_ru: 'Все вещи можно посмотреть и примерить.', map: '', photos: [],
+    },
   };
   return {
     categories, products, settings, orders: [], staff: [], seq: { product: 100, category: 100, order: 1000, broadcast: 0 },

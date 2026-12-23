@@ -869,3 +869,19 @@ Deno.test('why a post did not go out', () => {
     srv.postError({ error_code: 403, description: 'Forbidden: bot is not a member of the channel chat' }), srv.postError({ error_code: 400, description: 'Bad Request: wrong file' }),
   ], ['lost', 'rights', 'rights', 'Bad Request: wrong file']);
 });
+
+Deno.test('the showroom is cleaned the same way on both sides', () => {
+  for (const [n, m] of sides) {
+    const f = (x: unknown) => (m as Any).cleanSettings({ showroom: x }).showroom;
+    const empty = { on: false, addr_uz: '', addr_ru: '', hours: '', text_uz: '', text_ru: '', map: '', photos: [] };
+    assertEquals([f(undefined), f('x'), f({ on: true }), f({ on: true, addr_ru: ' ' })], [empty, empty, empty, empty], n);
+    assertEquals(f({ on: true, addr_ru: ' ул. 28 ', hours: '11–20', text_uz: 'Salom', map: 'http://yandex.uz/maps/-/CD1', photos: ['https://x/1.jpg', 'javascript:1', 'http://x/2.jpg', ...Array(5).fill('https://x/3.jpg')], x: 1 }),
+      { on: true, addr_uz: 'ул. 28', addr_ru: 'ул. 28', hours: '11–20', text_uz: 'Salom', text_ru: 'Salom', map: 'https://yandex.uz/maps/-/CD1', photos: ['https://x/1.jpg', ...Array(3).fill('https://x/3.jpg')] }, n);
+    const link = (m as Any).webLink;
+    assertEquals([link('Noname, Ташкент\nhttps://yandex.uz/maps/-/CD1?a=1 '), link('yandex.uz/maps/org/noname/25171242693/'), link('ул. Навои 5'), link('javascript:alert(1)'), link('Навои/5'), link(null), link(`https://x/${'a'.repeat(600)}`)],
+      ['https://yandex.uz/maps/-/CD1?a=1', 'https://yandex.uz/maps/org/noname/25171242693/', '', '', '', '', ''], n);
+  }
+  const x = web.cleanShowroom({ on: true, addr_uz: 'Navoiy 5' });
+  assertEquals([web.showroomOf({ showroom: x })?.addr_ru, web.showroomOf({ showroom: { ...x, on: false } }), web.showroomOf({}), web.showroomOf(undefined)], ['Navoiy 5', null, null, null]);
+  assertEquals([web.mapOf(x), web.mapOf({ ...x, map: 'https://yandex.uz/maps/-/CD1' })], ['https://yandex.uz/maps/?text=Navoiy%205', 'https://yandex.uz/maps/-/CD1']);
+});

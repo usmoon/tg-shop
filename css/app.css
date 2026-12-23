@@ -813,6 +813,16 @@ label:focus-within:has(> .file-in:focus-visible) { outline: 2px solid var(--acc)
 .ocard-gap { margin-top: 2px; text-align: right; font-size: 13.5px; font-weight: 600; color: var(--destr); }
 #oe-sum .sum-row span:last-child { flex: none; }
 
+/* ---------- the showroom ---------- */
+.hall { grid-column: 1 / -1; display: grid; gap: 10px; padding: 22px 0; border: solid var(--line); border-width: 1px 0; }
+.hall h2 { font-family: var(--serif); font-size: 21px; font-weight: 400; line-height: 1.2; }
+.hall-sub { margin-top: -4px; font-size: 13.5px; line-height: 1.4; color: var(--hint); overflow-wrap: anywhere; }
+.hall-text { line-height: 1.45; overflow-wrap: anywhere; white-space: pre-line; }
+.hall-ph { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 4px 0; }
+.hall-ph img { display: block; width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: var(--r); background: var(--photo); }
+.hall-ph.odd img:first-child { grid-column: 1 / -1; aspect-ratio: 4 / 3; }
+.pf-actions + .sub-title { padding-top: 28px; }
+
 /* ---------- "you looked at" in the catalogue ---------- */
 .seen { padding: 0 var(--pad) 12px; }
 .seen:empty { padding: 0; }

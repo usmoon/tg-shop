@@ -9,7 +9,7 @@ import {
   paymentsFor, normalizePhone, LIMITS, vkey, parseSizeChart, promoDiscount, cleanCode,
   SORTS, emptyFilter, filterCount, facets, applyFilter, compareSizes, cleanFavs, zonesOf, zoneFor, needsSlot,
   shortTime, fitHint, cardPhoto, hasBothPhotos, addOns, giftsOf, giftItem, giftFor,
-  looksOf, lookParts, lookDeals, lookOff,
+  looksOf, lookParts, lookDeals, lookOff, showroomOf, mapOf,
 } from './shared.js';
 import { installAdmin } from './admin.js';
 import { CONFIG } from './config.js';
@@ -528,8 +528,27 @@ function gridHTML() {
   // The looks and "you looked at" stand first while nothing is searched for or filtered.
   const start = S.cat === null && !S.q.trim() && !n;
   const looks = start ? looksNow() : [];
-  return `${looks.length ? `<div class="looks-box"><div class="rail-h">${t('looks')}</div><div class="rail looks">${looks.map(lookCard).join('')}</div></div>` : ''}${start ? `<div class="seen" id="seen">${seenHTML()}</div>` : ''}${tools}<div class="grid">${ps.map(card).join('')}</div>`;
+  return `${looks.length ? `<div class="looks-box"><div class="rail-h">${t('looks')}</div><div class="rail looks">${looks.map(lookCard).join('')}</div></div>` : ''}${start ? `<div class="seen" id="seen">${seenHTML()}</div>` : ''}${tools}<div class="grid">${ps.slice(0, HALL_AT).map(card).join('')}${start ? hallHTML() : ''}${ps.slice(HALL_AT).map(card).join('')}</div>`;
 }
+// ---------- the showroom: among the goods of the catalogue, after whole rows of two or three ----------
+const HALL_AT = 6;
+const contactName = () => String(settings().contact || '').trim().replace(/^@/, '').replace(/^https?:\/\/t\.me\//, '');
+const mapBtn = () => `<button class="primary" data-act="hall-map">${icon.pin}${t('howToGet')}</button>`;
+function hallHTML() {
+  const x = showroomOf(settings());
+  if (!x) return '';
+  const contact = contactName();
+  return `<section class="hall">
+    <h2>${t('showroom')}</h2>
+    <p class="hall-sub">${esc([L(x, 'addr'), x.hours].filter(Boolean).join(' · '))}</p>
+    ${L(x, 'text') ? `<p class="hall-text">${esc(L(x, 'text'))}</p>` : ''}
+    ${x.photos.length ? `<div class="hall-ph${x.photos.length % 2 ? ' odd' : ''}">${x.photos.map((u) => `<img src="${esc(u)}" loading="lazy" alt="">`).join('')}</div>` : ''}
+    ${mapBtn()}
+    ${contact ? `<button class="secondary" data-act="contact" data-v="${esc(contact)}">${icon.chat}${t('writeManager')}</button>` : ''}
+  </section>`;
+}
+A['hall-map'] = () => { const x = showroomOf(settings()); if (x) { TG.haptic.tap(); TG.openLink(mapOf(x)); } };
+
 // ---------- "you looked at" ----------
 const SEEN_MAX = 12;
 // One more than is shown: the product that is open now is left out of its own rail.
@@ -1638,8 +1657,7 @@ function ordersHTML() {
 V.profile = {
   html() {
     const u = TG.user();
-    const s = settings();
-    const contact = String(s.contact || '').trim().replace(/^@/, '').replace(/^https?:\/\/t\.me\//, '');
+    const contact = contactName();
     const name = u ? [u.first_name, u.last_name].filter(Boolean).join(' ') : '';
     let h = pageTitle(t('profile'));
     if (u) {
@@ -1651,6 +1669,7 @@ V.profile = {
     const btns = [];
     if (S.admin) btns.push(`<button class="primary" data-act="admin">${icon.settings}${t('shopAdmin')}</button>`);
     if (contact) btns.push(`<button class="secondary" data-act="contact" data-v="${esc(contact)}">${icon.chat}${t('askQ')}</button>`);
+    if (showroomOf(settings())) btns.push(`<button class="secondary" data-act="hall-map">${icon.pin}${t('howToGet')}</button>`);
     if (btns.length) h += `<div class="pf-actions">${btns.join('')}</div>`;
     if (!u && !api.isDemo) return h;
     if (S.news !== null) {

@@ -1,4 +1,5 @@
-// More of "Marketing", apart from admin.js: ready looks, posts in the channel by a schedule, and who gets the news.
+// More of "Marketing", apart from admin.js: ready looks, posts in the channel by a schedule, and who gets the news;
+// also the showroom from the settings.
 // `adm` holds the helpers of admin.js.
 import { t, L, money, fmt } from './i18n.js';
 import * as TG from './tg.js';
@@ -6,16 +7,18 @@ import * as api from './api.js';
 import { icon } from './icons.js';
 import {
   photosFor, colorsFor, available, LIMITS, lookParts, deliveryClock, planPosts, POST_TIMES, IDLE_DAYS, shortTime,
+  webLink, mapOf,
 } from './shared.js';
 
 export function installMarket(ctx, adm) {
   const { S, V, A, render, go, back, cur, toast, esc, errText, spinner, emptyBlock, reloadCatalog, closeSheet } = ctx;
-  const { field, toggle, num, fail } = adm;
+  const { field, area, toggle, num, fail } = adm;
   const products = () => S.adm.data?.products || [];
   const prod = (id) => products().find((p) => p.id === Number(id));
   const nameOf = (id) => L(prod(id) || {}, 'name') || '—';
   const thumb = (src) => `<div class="row-img">${src ? `<img src="${esc(src)}" alt="" loading="lazy">` : ''}</div>`;
   S.ledit = null;       // the look that is being edited
+  S.hedit = null;       // the showroom that is being edited
   S.plan = null;        // new posts: { ids, start, times }
   S.adm.posts = null;   // { posts, log } of the plan
 
@@ -97,12 +100,14 @@ export function installMarket(ctx, adm) {
   A['look-drop'] = (d) => { S.ledit.items.splice(Number(d.k), 1); TG.haptic.tap(); render(); };
   A['look-photo-x'] = () => { S.ledit.photo = ''; TG.haptic.tap(); render(); };
   A['look-more'] = () => { S.ledit.q = ''; go('adm_look_add'); };
-  async function putLooks(looks) {
-    const { settings } = await api.call('admin.save_settings', { settings: { ...S.adm.data.settings, looks } });
+  // One part of the settings, saved at once: { looks } or { showroom }.
+  async function putPart(part) {
+    const { settings } = await api.call('admin.save_settings', { settings: { ...S.adm.data.settings, ...part } });
     S.adm.data.settings = settings;
-    if (S.sedit) S.sedit.looks = settings.looks; // keep the other unsaved settings as they are
+    if (S.sedit) for (const k of Object.keys(part)) S.sedit[k] = settings[k]; // keep the other unsaved settings as they are
     await reloadCatalog();
   }
+  const putLooks = (looks) => putPart({ looks });
   async function saveLook() {
     const e = S.ledit;
     if (S.saving || e.busy) return;
@@ -132,6 +137,97 @@ export function installMarket(ctx, adm) {
       back();
     } catch (err) { fail(err); }
   };
+
+  // ---------- the showroom (opened from the settings, saved at once) ----------
+  const hallNow = () => S.adm.data.settings.showroom || {};
+  function hallRow() {
+    const x = hallNow();
+    return `<button class="row" data-act="adm-hall">${x.photos?.[0] ? thumb(x.photos[0]) : ''}<div class="row-main"><div class="row-title">${t('showroom')}</div>
+      <div class="row-sub">${x.on ? esc(L(x, 'addr')) : t('hallOff')}</div></div>${icon.chev}</button>`;
+  }
+  A['adm-hall'] = () => {
+    const x = hallNow();
+    const addr = S.adm.data.settings.pickup_address || '';
+    S.hedit = {
+      on: x.on ?? true, addr_uz: x.addr_uz || addr, addr_ru: x.addr_ru || addr, hours: x.hours || '',
+      text_uz: x.text_uz || '', text_ru: x.text_ru || '', map: x.map || '', photos: [...(x.photos || [])], busy: 0,
+    };
+    go('adm_hall');
+  };
+  V.adm_hall = {
+    title: () => t('showroom'),
+    html() {
+      const e = S.hedit;
+      if (!e) return '';
+      return `<h1 class="page-title">${t('showroom')}</h1>
+        <div class="sec">${toggle(t('lookVisible'), 'hedit.on', e.on)}</div>
+        <div class="sec-f">${t('hallHint')}</div>
+        <div class="sec-h">${t('hallWhere')}</div>
+        <div class="sec">
+          ${field(t('hallAddrUz'), 'hedit.addr_uz', e.addr_uz, 'maxlength="160"')}
+          ${field(t('hallAddrRu'), 'hedit.addr_ru', e.addr_ru, 'maxlength="160"')}
+          ${field(t('hallHours'), 'hedit.hours', e.hours, 'maxlength="60" placeholder="11:00–20:00"')}
+        </div>
+        <div class="sec-h">${t('hallMap')}</div>
+        <div class="sec">
+          ${field(t('hallLink'), 'hedit.map', e.map, 'maxlength="900" inputmode="url" autocapitalize="off" autocomplete="off" placeholder="https://yandex.uz/maps/…"')}
+          <button class="opt-row-btn" data-act="hall-try">${icon.pin}${t('hallTry')}</button>
+        </div>
+        <div class="sec-f">${t('hallMapHint')}</div>
+        <div class="sec-h">${t('hallPhotos')}</div>
+        <div class="sec"><div class="ph-row">${e.photos.map((u, i) => `<div class="ph"><img src="${esc(u)}" alt=""><button class="ph-x" data-act="hall-photo-x" data-i="${i}" aria-label="${t('del')}">${icon.x}</button></div>`).join('')}${'<div class="ph busy">…</div>'.repeat(e.busy)}
+          ${e.photos.length + e.busy < LIMITS.hall ? `<label class="ph add">${icon.camera}<span>${t('addPhoto')}</span><input type="file" accept="image/*" multiple data-upload></label>` : ''}</div></div>
+        <div class="sec-f">${t('hallPhotosHint', LIMITS.hall)}</div>
+        <div class="sec-h">${t('hallText')}</div>
+        <div class="sec">
+          ${area(t('hallTextUz'), 'hedit.text_uz', e.text_uz, '', 300)}
+          ${area(t('hallTextRu'), 'hedit.text_ru', e.text_ru, '', 300)}
+        </div>`;
+    },
+    main: () => ({ text: t('save'), onClick: saveHall, progress: S.saving || S.hedit?.busy > 0 }),
+  };
+  const hallBad = (e) => (e.on && !e.addr_uz.trim() && !e.addr_ru.trim() ? 'hallNeedAddr' : e.map.trim() && !webLink(e.map) ? 'hallBadLink' : '');
+  const wrong = (key) => { TG.haptic.err(); toast(t(key)); };
+  A['hall-photo-x'] = (d) => { S.hedit.photos.splice(Number(d.i), 1); TG.haptic.tap(); render(); };
+  A['hall-try'] = () => {
+    const e = S.hedit;
+    const bad = e.map.trim() || e.addr_uz.trim() || e.addr_ru.trim() ? hallBad({ ...e, on: false }) : 'hallNeedAddr';
+    if (bad) { wrong(bad); return; }
+    TG.openLink(mapOf({ ...e, map: webLink(e.map) }));
+  };
+  async function saveHall() {
+    const e = S.hedit;
+    if (S.saving || e.busy) return;
+    const bad = hallBad(e);
+    if (bad) { wrong(bad); return; }
+    const { busy: _busy, ...showroom } = e;
+    S.saving = true;
+    ctx.updateMain();
+    try {
+      await putPart({ showroom });
+      S.saving = false;
+      TG.haptic.ok();
+      toast(t('saved'));
+      back();
+    } catch (err) { S.saving = false; ctx.updateMain(); fail(err); }
+  }
+  async function hallUpload(input) {
+    const edit = S.hedit;
+    const files = [...input.files].slice(0, Math.max(0, LIMITS.hall - edit.photos.length - edit.busy));
+    input.value = '';
+    if (!files.length) return;
+    edit.busy += files.length;
+    render();
+    for (const f of files) {
+      try {
+        const { url } = await api.call('admin.upload', { data: await api.photoData(f), type: 'image/jpeg' });
+        edit.photos.push(url);
+      } catch (err) { fail(err); }
+      edit.busy--;
+      if (S.hedit === edit && cur().name === 'adm_hall') render();
+    }
+  }
+
   function goodsList() {
     const q = S.ledit.q.trim().toLowerCase();
     const ps = products().filter((p) => available(p) && !S.ledit.items.some((i) => i.id === p.id)
@@ -314,11 +410,12 @@ export function installMarket(ctx, adm) {
     : a.kind === 'size' ? t('sizeN', a.size) : t(`grp_${a.kind}`));
 
   return {
-    screens: ['adm_look', 'adm_look_add', 'adm_posts', 'adm_plan'],
-    lookRows, postRows, newsWho, newsCount, audience, groupName,
+    screens: ['adm_look', 'adm_look_add', 'adm_posts', 'adm_plan', 'adm_hall'],
+    hallRow, lookRows, postRows, newsWho, newsCount, audience, groupName,
     // Inputs, searches and photos of these screens; true when handled here.
     bound(path, el, e) {
       if (path === 'plan.start') { if (e.type === 'change') render(); return true; }
+      if (path.startsWith('hedit.')) return true;
       if (!path.startsWith('ledit.')) return false;
       if (path === 'ledit.pct') {
         const box = document.getElementById('look-sum');
@@ -334,6 +431,7 @@ export function installMarket(ctx, adm) {
       return true;
     },
     upload(input) {
+      if (cur().name === 'adm_hall') { hallUpload(input); return true; }
       if (cur().name !== 'adm_look') return false;
       const file = input.files[0];
       const edit = S.ledit;

@@ -16,13 +16,13 @@ export const LIMITS = {
   lines: 50, qty: 99, colors: 20, sizes: 40, photos: 30, colorPhotos: 5, stock: 100000, openOrders: 3,
   waits: 30, chart: 1500, news: 800, review: 1000, favs: 100, zones: 8, zoneDays: 60,
   receipts: 5, gifts: 5, promoBatch: 100, promos: 900, bulk: 300,
-  looks: 30, lookItems: 6, posts: 100,
+  looks: 30, lookItems: 6, posts: 100, hall: 4,
 };
 export const SETTINGS_KEYS = [
   'shop_name', 'tagline_uz', 'tagline_ru', 'delivery_price', 'free_from', 'pickup_address',
   'card_number', 'card_owner', 'channel', 'contact', 'orders_chat', 'post_lang', 'admin_lang',
   'pay_click', 'pay_payme', 'seller_info', 'remind_hours', 'digest_hour', 'low_stock', 'zones',
-  'pay_hours', 'gifts', 'looks',
+  'pay_hours', 'gifts', 'looks', 'showroom',
 ];
 export const REMIND_HOURS = [0, 1, 3, 6, 24];
 // Morning summary for the owners: the Tashkent hour it comes at (0 = off) and what counts as "running out".
@@ -221,6 +221,7 @@ export function cleanSettings(s) {
     else if (k === 'zones') out[k] = cleanZones(s[k]);
     else if (k === 'gifts') out[k] = cleanGifts(s[k]);
     else if (k === 'looks') out[k] = cleanLooks(s[k]);
+    else if (k === 'showroom') out[k] = cleanShowroom(s[k]);
     else if (k === 'pay_hours') out[k] = PAY_HOURS.includes(Number(s[k])) ? Number(s[k]) : 0;
     else out[k] = str(s[k], k === 'seller_info' ? 400 : k.startsWith('tagline') ? 140 : 120);
   }
@@ -344,6 +345,28 @@ export function cleanLooks(list) {
   }
   return out;
 }
+// ---------- the showroom ----------
+// settings.showroom: where the shop itself is, with a button that opens the map:
+// {on, addr_uz, addr_ru, hours, text_uz, text_ru, map, photos: [up to LIMITS.hall]}.
+// A link as people paste it: with words around it (the map app's "Share"), or without https://.
+export function webLink(v) {
+  const s = String(v ?? '').trim();
+  const found = s.match(/https?:\/\/[^\s<>"']+/i)?.[0] || (/^[a-z0-9-]+(\.[a-z0-9-]+)+\/[^\s<>"']*$/i.test(s) ? `https://${s}` : '');
+  return found.length > 600 ? '' : found.replace(/^https?:/i, 'https:');
+}
+export function cleanShowroom(x) {
+  const o = x && typeof x === 'object' ? x : {};
+  const addr_uz = str(o.addr_uz, 160) || str(o.addr_ru, 160);
+  const text_uz = str(o.text_uz, 300) || str(o.text_ru, 300);
+  return {
+    on: o.on === true && !!addr_uz, addr_uz, addr_ru: str(o.addr_ru, 160) || addr_uz, hours: str(o.hours, 60),
+    text_uz, text_ru: str(o.text_ru, 300) || text_uz, map: webLink(o.map),
+    photos: (Array.isArray(o.photos) ? o.photos : []).map(String).filter((u) => HTTPS.test(u)).slice(0, LIMITS.hall),
+  };
+}
+export const showroomOf = (settings) => (settings?.showroom?.on ? settings.showroom : null);
+// Without a link the button looks the address up in Yandex Maps.
+export const mapOf = (x) => x.map || `https://yandex.uz/maps/?text=${encodeURIComponent(x.addr_ru || x.addr_uz)}`;
 export const looksOf = (settings) => (Array.isArray(settings?.looks) ? settings.looks : []).filter((x) => x.visible);
 // The complete looks among the lines of an order and what each takes off. One thing counts for one look only; the
 // look that saves the buyer more goes first.
