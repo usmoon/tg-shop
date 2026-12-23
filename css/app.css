@@ -629,6 +629,7 @@ body.sheet-open .toast { bottom: auto; top: calc(18px + env(safe-area-inset-top,
 .mini-ph img { width: 100%; height: 100%; object-fit: cover; }
 .mini-name { font-size: 13px; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .mini b { font-size: 13.5px; }
+.mini small { font-size: 12.5px; color: var(--hint); }
 
 .promo-row { display: flex; gap: 8px; align-items: center; padding-bottom: 12px; margin-bottom: 8px; border-bottom: 1px solid var(--line); }
 .promo-row .in { flex: 1; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r); background: var(--field); text-transform: uppercase; }
@@ -811,6 +812,14 @@ label:focus-within:has(> .file-in:focus-visible) { outline: 2px solid var(--acc)
 .oe-foot .link-btn { min-height: 38px; color: var(--hint); }
 .ocard-gap { margin-top: 2px; text-align: right; font-size: 13.5px; font-weight: 600; color: var(--destr); }
 #oe-sum .sum-row span:last-child { flex: none; }
+
+/* ---------- "you looked at" in the catalogue ---------- */
+.seen { padding: 0 var(--pad) 12px; }
+.seen:empty { padding: 0; }
+.seen .rail-h { margin-top: 0; }
+.seen .rail { margin: 0 calc(-1 * var(--pad)); padding: 0 var(--pad) 6px; scroll-padding: 0 var(--pad); }
+.seen .mini, .seen .mini-ph { width: 96px; }
+.seen .mini b { font-size: 13px; white-space: nowrap; }
 
 /* ---------- ready looks ---------- */
 .looks-box { margin: 0 var(--pad) 18px; }

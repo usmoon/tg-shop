@@ -24,7 +24,7 @@ const A = {}; // click actions (data-act)
 const UID = TG.user()?.id || 'guest';
 const KEY = {
   cart: `shop_cart_v2_${UID}`, favs: `shop_fav_v2_${UID}`, nonce: `shop_nonce_${UID}`, profile: `shop_profile_v2_${UID}`,
-  waits: `shop_waits_${UID}`, favSync: `shop_fav_sync_${UID}`, worn: 'shop_worn',
+  waits: `shop_waits_${UID}`, favSync: `shop_fav_sync_${UID}`, worn: 'shop_worn', seen: `shop_seen_${UID}`,
 };
 
 const S = {
@@ -58,6 +58,7 @@ const S = {
   receiptBusy: null, // the order whose receipt is being sent
   tone: {}, // the colour chosen on a catalogue card: { product id: hex }
   worn: localStorage.getItem(KEY.worn) === '1', // cards show the thing on a person where there is such a photo
+  seen: cleanFavs(readJSON(KEY.seen, [])), // ids of the products opened last, the newest first; only on this device
   adds: null, // "add to the order": the ids on the screen, so that they keep their places
 };
 
@@ -524,10 +525,35 @@ function gridHTML() {
       ? emptyBlock(icon.search, t('nothing'), t('filterNoneHint'), `<button class="secondary" data-act="f-reset">${t('filterReset')}</button>`)
       : emptyBlock(icon.search, t('nothing'), t('nothingHint')));
   }
-  // The looks stand first while nothing is searched for or filtered.
-  const looks = S.cat === null && !S.q.trim() && !n ? looksNow() : [];
-  return `${looks.length ? `<div class="looks-box"><div class="rail-h">${t('looks')}</div><div class="rail looks">${looks.map(lookCard).join('')}</div></div>` : ''}${tools}<div class="grid">${ps.map(card).join('')}</div>`;
+  // The looks and "you looked at" stand first while nothing is searched for or filtered.
+  const start = S.cat === null && !S.q.trim() && !n;
+  const looks = start ? looksNow() : [];
+  return `${looks.length ? `<div class="looks-box"><div class="rail-h">${t('looks')}</div><div class="rail looks">${looks.map(lookCard).join('')}</div></div>` : ''}${start ? `<div class="seen" id="seen">${seenHTML()}</div>` : ''}${tools}<div class="grid">${ps.map(card).join('')}</div>`;
 }
+// ---------- "you looked at" ----------
+const SEEN_MAX = 12;
+// One more than is shown: the product that is open now is left out of its own rail.
+function markSeen(id) {
+  S.seen = cleanFavs([id, ...S.seen]).slice(0, SEEN_MAX + 1);
+  try { localStorage.setItem(KEY.seen, JSON.stringify(S.seen)); } catch { /* storage full: kept until the shop is closed */ }
+}
+const seenNow = (but) => S.seen.map(prod).filter((x) => x?.visible && x.id !== but).slice(0, SEEN_MAX);
+function seenHTML() {
+  const ps = seenNow();
+  return ps.length ? `<div class="rail-h">${t('seen')}</div><div class="rail">${ps.map((x) => miniCard(x, true)).join('')}</div>` : '';
+}
+// After a product is closed. When the rail is above the screen, the goods on the screen stay where they are:
+// Chromium does it by itself (scroll anchoring), an iPhone needs the page moved.
+const ANCHORS = !!window.CSS?.supports?.('overflow-anchor: auto');
+function refreshSeen() {
+  const box = document.getElementById('seen');
+  if (!box) return;
+  const above = box.getBoundingClientRect().bottom < root.querySelector('.chips').getBoundingClientRect().bottom;
+  const h = box.offsetHeight;
+  box.innerHTML = seenHTML();
+  if (above && !ANCHORS) window.scrollBy(0, box.offsetHeight - h);
+}
+
 // A new category or filter starts from its first model, right under the chips, which stay on screen while scrolling.
 function toFirstModel() {
   const grid = document.getElementById('grid');
@@ -783,22 +809,25 @@ const waitChips = (p, sizes) => `<div class="sizes">${sizes.map((z) => {
   return `<button class="size wait${on ? ' on' : ''}" data-act="wait" data-v="${esc(z)}" aria-pressed="${on}">${on ? icon.check : '🔔 '}${esc(z)}</button>`;
 }).join('')}</div>`;
 
-// "Bought together" (from real orders) and "similar" (same category, closest price) rails.
+// A product in a rail; the short one has no name under the photo.
+function miniCard(x, short) {
+  const src = cover(x);
+  const name = esc(L(x, 'name'));
+  const price = available(x) ? `<b>${money(x.price)}</b>` : `<small>${t('out')}</small>`;
+  return `<button class="mini" data-act="open" data-id="${x.id}">
+    <span class="mini-ph">${src ? `<img src="${esc(src)}" loading="lazy" alt="${short ? name : ''}">` : icon.image}</span>
+    ${short && src ? '' : `<span class="mini-name">${name}</span>`}${price}</button>`;
+}
+// "Bought together" (from real orders), "similar" (same category, closest price) and "you looked at" rails.
 function railsHTML(p) {
-  const miniCard = (x) => {
-    const src = cover(x);
-    return `<button class="mini" data-act="open" data-id="${x.id}">
-      <span class="mini-ph">${src ? `<img src="${esc(src)}" loading="lazy" alt="">` : icon.image}</span>
-      <span class="mini-name">${esc(L(x, 'name'))}</span><b>${money(x.price)}</b></button>`;
-  };
-  const rail = (title, ps) => (ps.length ? `<div class="rail-h">${t(title)}</div><div class="rail">${ps.map(miniCard).join('')}</div>` : '');
+  const rail = (title, ps) => (ps.length ? `<div class="rail-h">${t(title)}</div><div class="rail">${ps.map((x) => miniCard(x)).join('')}</div>` : '');
   const together = (S.bt?.[p.id] || []).map(prod).filter((x) => x && x.id !== p.id && available(x)).slice(0, 6);
   const similar = S.catalog.products
     .filter((x) => x.id !== p.id && x.category_id === p.category_id && available(x) && !together.includes(x))
     .sort((a, b) => Math.abs(a.price - p.price) - Math.abs(b.price - p.price)).slice(0, 6);
   const looks = looksNow().filter((v) => v.parts.some((q) => q.p.id === p.id));
   const inLooks = looks.length ? `<div class="rail-h">${t('lookWith')}</div><div class="rail">${looks.map(lookCard).join('')}</div>` : '';
-  return inLooks + rail('boughtWith', together) + rail('similar', similar);
+  return inLooks + rail('boughtWith', together) + rail('similar', similar) + rail('seen', seenNow(p.id));
 }
 
 function sheetHTML(p, descOpen, chartOpen) {
@@ -912,6 +941,7 @@ function openProduct(id, tone, src) {
   const old = sheetEl.querySelector('.sheet');
   if (old) { old.scrollTop = 0; old.querySelectorAll('details').forEach((d) => { d.open = false; }); }
   S.sheet = { id: p.id, fresh: !S.sheet };
+  markSeen(p.id);
   track('views', p.id);
   renderSheet();
   syncChrome();
@@ -932,6 +962,7 @@ function closeSheet(quiet) {
   sheetEl.hidden = true;
   sheetEl.innerHTML = '';
   document.body.classList.remove('sheet-open');
+  refreshSeen();
   if (quiet) return;
   if (cur().name === 'cart') render(); else renderTabs();
   syncChrome();
